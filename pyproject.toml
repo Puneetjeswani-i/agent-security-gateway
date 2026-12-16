@@ -1,0 +1,58 @@
+[project]
+name = "asg"
+version = "0.1.0"
+description = "Agent Security Gateway: a FastAPI service that sits between AI agents and the MCP tools they call."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.7",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.100",
+    "pyright>=1.1.380",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+# ---------- ruff: linter + formatter (think Checkstyle + Spotless) ----------
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",  # pycodestyle
+    "F",       # pyflakes (unused imports, undefined names)
+    "I",       # import sorting
+    "B",       # bugbear (catches the mutable-default trap, among others)
+    "UP",      # pyupgrade (modern syntax)
+    "SIM",     # simplifications
+    "RUF",     # ruff-specific rules
+]
+
+[tool.ruff.lint.per-file-ignores]
+# The basics folder shows the mutable-default bug on purpose.
+"src/asg/basics/pitfalls.py" = ["B006"]
+
+# ---------- pyright: static type checker (the "javac" step Python lacks) ----------
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+
+# ---------- pytest: test runner (think JUnit) ----------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
