@@ -8,6 +8,9 @@ built for agents.
 
 ## Status
 
+**M1: FastAPI skeleton.** The gateway runs and answers `allow` to every tool
+call. Real checks come in later milestones.
+
 **M0: setup.** The project skeleton and checks are in place. `src/asg/basics/`
 holds short Java-to-Python notes, each with a test in `tests/basics/`.
 
@@ -15,9 +18,33 @@ holds short Java-to-Python notes, each with a test in `tests/basics/`.
 
 ```
 src/asg/            the gateway package
+src/asg/main.py     the FastAPI app and endpoints (like a @RestController)
+src/asg/models.py   request and reply shapes (like DTOs with @Valid)
+src/asg/config.py   Settings and get_settings() (like @ConfigurationProperties + @Bean)
 src/asg/basics/     Java-to-Python learning notes (type hints, Pydantic, async, ...)
 tests/              pytest tests, mirroring src/
 ```
+
+## Run the gateway
+
+```bash
+uv sync
+uv run fastapi dev src/asg/main.py   # like mvn spring-boot:run, reloads on save
+```
+
+Then open http://127.0.0.1:8000/docs for the Swagger page, or try:
+
+```bash
+curl http://127.0.0.1:8000/health
+curl -X POST http://127.0.0.1:8000/v1/tool-calls \
+  -H 'Content-Type: application/json' \
+  -d '{"agent_id": "bank-bot", "tool": "transfer", "args": {}}'
+```
+
+| Endpoint | What it does |
+|---|---|
+| `GET /health` | returns `{"status": "ok"}` |
+| `POST /v1/tool-calls` | returns `{"decision": "allow", "reason": "no rules yet"}`; a missing `agent_id` or `tool` gets 422 |
 
 ## Run the checks
 
