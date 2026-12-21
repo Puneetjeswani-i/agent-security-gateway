@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     # Like spring.datasource.url. "+asyncpg" picks the async Postgres driver.
     database_url: str = "postgresql+asyncpg://asg:asg@localhost:5432/asg"
 
+    # M3: the model the victim agent uses (ASG_LLM_MODEL / ASG_LLM_EFFORT).
+    # The Claude key itself is NOT a setting: the Anthropic SDK reads ANTHROPIC_API_KEY
+    # (or an `ant auth login` profile) straight from the environment.
+    llm_model: str = "claude-opus-5-5"
+    llm_effort: str = "medium"  # low / medium / high: how hard the model thinks
+
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean
 def get_settings() -> Settings:
