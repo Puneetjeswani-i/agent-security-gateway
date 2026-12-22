@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     llm_model: str = "claude-opus-5-5"
     llm_effort: str = "medium"  # low / medium / high: how hard the model thinks
 
+    # M3: an open model for `--llm open` (Ollama on your laptop by default, or Groq).
+    # ASG_OPEN_LLM_API_KEY is only needed for Groq; keep it in .env, which git ignores.
+    open_llm_base_url: str = "http://localhost:11434/v1"
+    open_llm_model: str = "llama3.1:8b"
+    open_llm_api_key: str = ""
+
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean
 def get_settings() -> Settings:

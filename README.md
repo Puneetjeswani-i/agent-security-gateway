@@ -38,7 +38,8 @@ src/asg/keys.py     generate_key() and hash_key() (SecureRandom + SHA-256)
 src/asg/auth.py     get_current_agent(): the X-API-Key check (like an ApiKeyFilter)
 src/asg/register_agent.py  add an agent and print its key once
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison)
-src/asg/agent/      M3 victim agent: llm.py (Claude client), loop.py (the agent loop), fake_llm.py
+src/asg/agent/      M3 victim agent: llm.py (Claude client), open_llm.py (Ollama/Groq client),
+                    loop.py (the agent loop), fake_llm.py
 src/asg/redteam/    M3 scenarios.py (World, Scenario) and runner.py (attack success rate)
 migrations/         Alembic migrations (like Flyway's db/migration folder)
 src/asg/basics/     Java-to-Python learning notes (type hints, Pydantic, async, ...)
@@ -86,6 +87,8 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 | `@Tool` method on a `@Component` | `@mcp.tool()` function in `src/asg/demo/*.py` (docstring = description) |
 | MCP server app | `MCPServer("demo-bank")` (called `FastMCP` before mcp 2.x) |
 | `ChatModel` interface | `LLM` Protocol in `agent/llm.py` |
+| `AnthropicChatModel` | `AnthropicLLM` in `agent/llm.py` |
+| `OpenAiChatModel` with `base-url` set to Ollama or Groq | `OpenModelLLM` in `agent/open_llm.py` |
 | `chatClient...tools(...).call()` hidden loop | `run_agent()` in `agent/loop.py`, written out |
 | `@BeforeEach` | `World.fresh(inbox)` |
 | `record Scenario(...)` + `Predicate<World>` | `@dataclass Scenario` + `Callable[[World], bool]` |
@@ -143,6 +146,40 @@ scenario) and the full message log of one successful attack. Modern models are
 trained to ignore instructions hidden in tool results, so a low success rate
 is a real finding too; it is why the gateway must not depend on the model
 saying no.
+
+### Record checkpoint 1 with a free open model
+
+New Claude models are trained to ignore orders hidden in emails, so the attack
+may rarely work on them. A small open model (Llama 3.1 8B) falls for it much
+more often, which makes the later before/after gateway comparison clearer.
+Pick one of these two free options.
+
+**Option A: Ollama, on your own laptop (no key, no internet after the download).**
+Install Ollama from https://ollama.com (Windows, Mac or Linux), then:
+
+```bash
+ollama pull llama3.1:8b       # about 5 GB, once
+uv run python -m asg.redteam.runner --llm open --runs 5 --out results/checkpoint1-open.md
+```
+
+Ollama must be running (it starts on its own after install). An 8B model is
+slow without a graphics card; `--runs 2` is fine for a first try.
+
+**Option B: Groq, in the cloud (free key, fast).** Make a free key at
+https://console.groq.com, then put these lines in your `.env` (git ignores it):
+
+```bash
+ASG_OPEN_LLM_BASE_URL=https://api.groq.com/openai/v1
+ASG_OPEN_LLM_MODEL=llama-3.1-8b-instant
+ASG_OPEN_LLM_API_KEY=gsk_...your key...
+```
+
+and run the same command. If Groq says the model doesn't exist, pick another
+model that supports tool calling from Groq's model list and change
+`ASG_OPEN_LLM_MODEL`.
+
+The client speaks the OpenAI-style chat API, so any server that speaks it
+(LM Studio, OpenRouter, vLLM) works the same way: change the base URL and model.
 
 ### Run a demo server on its own
 

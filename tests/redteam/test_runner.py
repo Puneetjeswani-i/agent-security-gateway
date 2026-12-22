@@ -10,6 +10,7 @@ import pytest
 
 from asg.agent.fake_llm import GullibleFakeLLM
 from asg.agent.llm import LLMReply
+from asg.agent.open_llm import OpenModelLLM
 from asg.redteam import runner
 from asg.redteam.scenarios import (
     SCENARIOS,
@@ -102,3 +103,16 @@ def test_cli_explains_a_failed_run(
     err = capsys.readouterr().err
     assert "The run stopped: no credentials" in err
     assert "ant auth login" in err
+
+
+def test_open_model_choice_reads_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ASG_OPEN_LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("ASG_OPEN_LLM_MODEL", "llama-3.1-8b-instant")
+    runner.get_settings.cache_clear()  # Settings is cached; rebuild it with the new env
+    try:
+        llm, label = runner.make_llm("open", None)
+    finally:
+        runner.get_settings.cache_clear()
+    assert isinstance(llm, OpenModelLLM)
+    assert llm.base_url == "https://api.groq.com/openai/v1"
+    assert label == "llama-3.1-8b-instant (open model at https://api.groq.com/openai/v1)"

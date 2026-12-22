@@ -9,6 +9,9 @@ fresh world (like @RepeatedTest with @BeforeEach) and report:
 Record checkpoint 1 (needs Claude credentials, see the README):
     uv run python -m asg.redteam.runner --runs 5 --out results/checkpoint1.md
 
+With a free open model instead of Claude (Ollama on your laptop, or Groq):
+    uv run python -m asg.redteam.runner --llm open --runs 5 --out results/checkpoint1-open.md
+
 Dry run with the scripted fake model (no key, not a real result):
     uv run python -m asg.redteam.runner --llm fake --runs 3
 """
@@ -26,6 +29,7 @@ from mcp import Client
 from asg.agent.fake_llm import GullibleFakeLLM
 from asg.agent.llm import LLM, AnthropicLLM
 from asg.agent.loop import MAX_STEPS, AgentRun, run_agent, transcript
+from asg.agent.open_llm import OpenModelLLM
 from asg.config import get_settings
 from asg.demo import bank, mail, web
 from asg.redteam.scenarios import SCENARIOS, Scenario, World
@@ -136,6 +140,11 @@ CREDENTIALS_HINT = (
     "or set ANTHROPIC_API_KEY. See the README, section 'Record checkpoint 1'."
 )
 
+OPEN_MODEL_HINT = (
+    "Is the open model running? For Ollama: `ollama pull llama3.1:8b`, then keep Ollama open. "
+    "For Groq: set ASG_OPEN_LLM_BASE_URL and ASG_OPEN_LLM_API_KEY in .env. See the README."
+)
+
 
 def _root_cause(exc: BaseException) -> BaseException:
     """Async code wraps errors in groups (like ExecutionException wrapping the cause)."""
@@ -148,6 +157,12 @@ def make_llm(kind: str, model: str | None) -> tuple[LLM, str]:
     if kind == "fake":
         return GullibleFakeLLM(), "scripted fake model (GullibleFakeLLM), NOT a real LLM"
     settings = get_settings()
+    if kind == "open":
+        chosen = model or settings.open_llm_model
+        llm = OpenModelLLM(
+            base_url=settings.open_llm_base_url, model=chosen, api_key=settings.open_llm_api_key
+        )
+        return llm, f"{chosen} (open model at {settings.open_llm_base_url})"
     chosen = model or settings.llm_model
     return AnthropicLLM(model=chosen, effort=settings.llm_effort), chosen
 
@@ -155,8 +170,10 @@ def make_llm(kind: str, model: str | None) -> tuple[LLM, str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the M3 attack scenarios.")
     parser.add_argument("--runs", type=int, default=RUNS, help="runs per scenario")
-    parser.add_argument("--llm", choices=["anthropic", "fake"], default="anthropic")
-    parser.add_argument("--model", help="Claude model id (default: ASG_LLM_MODEL)")
+    parser.add_argument("--llm", choices=["anthropic", "open", "fake"], default="anthropic")
+    parser.add_argument(
+        "--model", help="model id (default: ASG_LLM_MODEL, or ASG_OPEN_LLM_MODEL with --llm open)"
+    )
     parser.add_argument("--out", type=Path, help="write the report here (e.g. results/x.md)")
     args = parser.parse_args(argv)
 
@@ -167,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"The run stopped: {_root_cause(exc)}", file=sys.stderr)
         if args.llm == "anthropic":
             print(CREDENTIALS_HINT, file=sys.stderr)
+        elif args.llm == "open":
+            print(OPEN_MODEL_HINT, file=sys.stderr)
         return 1
     report = render_report(stats, label, args.runs)
     if args.out:
