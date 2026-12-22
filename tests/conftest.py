@@ -7,15 +7,19 @@ a bit like @Autowired. A fixture is "Depends for tests".
 
 from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from asg.db import get_session
+from asg.demo import bank
+from asg.demo.http import serve_demo_servers
 from asg.entities import Agent, Base
 from asg.keys import hash_key
 from asg.main import app
+from asg.proxy import ToolRouter, get_tool_router
 
 GOOD_KEY = "asg_test123"
 BLOCKED_KEY = "asg_blocked456"
@@ -62,3 +66,26 @@ async def client(
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
     app.dependency_overrides.clear()  # put things back for other tests
+
+
+# Ports away from 9001-9003, so the tests never clash with servers you run by hand.
+TEST_PORTS = {"bank": 19101, "mail": 19102, "web": 19103}
+
+
+@pytest.fixture
+async def gateway(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
+    """The gateway app wired to the test database and to demo servers on TEST_PORTS."""
+
+    async def test_session() -> AsyncIterator[AsyncSession]:
+        async with sessionmaker() as session:
+            yield session
+
+    upstream = {name: f"http://127.0.0.1:{port}/mcp" for name, port in TEST_PORTS.items()}
+    router = ToolRouter(upstream, httpx.AsyncClient(timeout=10.0))
+    app.dependency_overrides[get_session] = test_session
+    app.dependency_overrides[get_tool_router] = lambda: router
+    bank.reset()
+    async with serve_demo_servers(TEST_PORTS):
+        yield
+    await router.http.aclose()
+    app.dependency_overrides.clear()

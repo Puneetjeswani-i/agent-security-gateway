@@ -7,6 +7,9 @@ Depends(get_settings), which is FastAPI's version of @Autowired.
 M2: Settings now reads environment variables (and a .env file) that start with
 ASG_, so ASG_DATABASE_URL=... overrides database_url. Same idea as Spring reading
 asg.database-url from application.properties or the environment.
+
+M4: the gateway learns where the three demo MCP servers live (upstream_servers),
+and the runner learns where the gateway is (gateway_url, gateway_api_key).
 """
 
 from functools import lru_cache
@@ -32,6 +35,19 @@ class Settings(BaseSettings):
     open_llm_base_url: str = "http://localhost:11434/v1"
     open_llm_model: str = "llama3.1:8b"
     open_llm_api_key: str = ""
+
+    # M4: the real MCP servers behind the gateway, by name. Like a map of
+    # @Value("${asg.upstream.bank}") URLs. Override with JSON in ASG_UPSTREAM_SERVERS.
+    upstream_servers: dict[str, str] = {
+        "bank": "http://127.0.0.1:9001/mcp",
+        "mail": "http://127.0.0.1:9002/mcp",
+        "web": "http://127.0.0.1:9003/mcp",
+    }
+
+    # M4: where the red-team runner finds the gateway (`--via-gateway`), and the agent
+    # key it sends there. Put ASG_GATEWAY_API_KEY in .env (git-ignored), never in code.
+    gateway_url: str = "http://127.0.0.1:8000/mcp"
+    gateway_api_key: str = ""
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean

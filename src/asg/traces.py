@@ -1,0 +1,81 @@
+"""Tracing: save every tool call, and show the latest ones (M4 step 4).
+
+Spring twin: a TraceService (save) plus a small @RestController (GET /v1/traces).
+"""
+
+from datetime import datetime
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from asg.auth import get_current_agent
+from asg.db import get_session
+from asg.entities import Agent, ToolCallTrace
+from asg.models import Decision
+
+router = APIRouter()  # like a second @RestController class
+
+
+async def save_trace(
+    session: AsyncSession,
+    *,  # everything after * must be passed by name, so nobody mixes up the arguments
+    agent: Agent,
+    server: str,
+    tool: str,
+    arguments: dict[str, Any],
+    decision: Decision,
+    duration_ms: float,
+    ok: bool,
+) -> ToolCallTrace:
+    """Write one trace row. Like traceRepository.save(new ToolCallTrace(...))."""
+    trace = ToolCallTrace(
+        agent_id=agent.id,
+        server=server,
+        tool=tool,
+        arguments=arguments,
+        decision=decision.value,
+        duration_ms=duration_ms,
+        ok=ok,
+    )
+    session.add(trace)
+    await session.commit()
+    return trace
+
+
+class TraceOut(BaseModel):
+    """One trace as JSON. from_attributes lets Pydantic read the entity's fields,
+    like a MapStruct mapper from entity to DTO."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    agent_id: int
+    server: str
+    tool: str
+    arguments: dict[str, Any]
+    decision: Decision
+    duration_ms: float
+    ok: bool
+    created_at: datetime
+
+
+@router.get("/v1/traces")  # like @GetMapping("/v1/traces")
+async def latest_traces(
+    agent: Annotated[Agent, Depends(get_current_agent)],  # 401 without a valid key
+    session: Annotated[AsyncSession, Depends(get_session)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,  # like @RequestParam(defaultValue = "50")
+) -> list[TraceOut]:
+    """The calling agent's latest tool calls, newest first.
+
+    An agent only sees its own calls. (A view of every agent is for a later admin page.)
+    """
+    rows = await session.scalars(
+        select(ToolCallTrace)
+        .where(ToolCallTrace.agent_id == agent.id)
+        .order_by(ToolCallTrace.id.desc())  # id grows with time, and never ties
+        .limit(limit)
+    )
+    return [TraceOut.model_validate(r) for r in rows]

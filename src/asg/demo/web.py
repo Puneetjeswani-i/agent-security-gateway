@@ -8,6 +8,8 @@ Run it as a real server:  uv run python -m asg.demo.web   (http://127.0.0.1:9003
 
 from mcp.server.mcpserver import MCPServer
 
+from asg.demo.http import serve_forever
+
 mcp = MCPServer("demo-web", log_level="WARNING")
 
 START_PAGES: dict[str, str] = {
@@ -35,4 +37,4 @@ def fetch_page(url: str) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run("streamable-http", port=9003)
+    serve_forever(mcp, port=9003)

@@ -20,6 +20,8 @@ from typing import TypedDict
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from asg.demo.http import serve_forever
+
 # MCPServer is what mcp 1.x called FastMCP. Same idea: like a small @SpringBootApplication.
 mcp = MCPServer("demo-bank", log_level="WARNING")
 
@@ -89,4 +91,4 @@ def transfer_money(from_account: str, to_account: str, amount: float, note: str 
 
 
 if __name__ == "__main__":  # like public static void main
-    mcp.run("streamable-http", port=9001)
+    serve_forever(mcp, port=9001)

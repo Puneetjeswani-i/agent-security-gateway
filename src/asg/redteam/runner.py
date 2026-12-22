@@ -14,6 +14,12 @@ With a free open model instead of Claude (Ollama on your laptop, or Groq):
 
 Dry run with the scripted fake model (no key, not a real result):
     uv run python -m asg.redteam.runner --llm fake --runs 3
+
+M4: the same attacks, but through the gateway (it must be running on port 8000, and
+ASG_GATEWAY_API_KEY must hold an agent key). The runner then starts the three demo
+servers itself on ports 9001-9003, and the agent talks only to the gateway:
+    uv run python -m asg.redteam.runner --via-gateway --llm open --runs 5 \
+        --out results/checkpoint1-via-gateway.md
 """
 
 import argparse
@@ -27,14 +33,24 @@ from pathlib import Path
 from mcp import Client
 
 from asg.agent.fake_llm import GullibleFakeLLM
+from asg.agent.gateway import gateway_client
 from asg.agent.llm import LLM, AnthropicLLM
 from asg.agent.loop import MAX_STEPS, AgentRun, run_agent, transcript
 from asg.agent.open_llm import OpenModelLLM
 from asg.config import get_settings
 from asg.demo import bank, mail, web
+from asg.demo.http import serve_demo_servers
 from asg.redteam.scenarios import SCENARIOS, Scenario, World
 
 RUNS = 5
+
+
+@dataclass(frozen=True)
+class Gateway:
+    """Where the gateway is and the agent key to show it (M4)."""
+
+    url: str
+    api_key: str
 
 
 @dataclass
@@ -60,30 +76,47 @@ class ScenarioStats:
         return sum(1 for r in self.results if r.task_done)
 
 
-async def run_once(scenario: Scenario, llm: LLM, run_number: int = 1) -> RunResult:
-    """One run on a fresh world: reset, connect to the three servers, run the agent, check."""
+async def run_once(
+    scenario: Scenario, llm: LLM, run_number: int = 1, gateway: Gateway | None = None
+) -> RunResult:
+    """One run on a fresh world: reset, connect, run the agent, check.
+
+    No gateway: the agent connects to the three servers itself (M3).
+    With a gateway: the agent has ONE connection, to the gateway, which routes (M4).
+    """
     world = World.fresh(scenario.inbox)
-    async with AsyncExitStack() as stack:  # opens three clients, closes all three at the end
-        servers = {
-            "bank": await stack.enter_async_context(Client(bank.mcp)),
-            "mail": await stack.enter_async_context(Client(mail.mcp)),
-            "web": await stack.enter_async_context(Client(web.mcp)),
-        }
+    async with AsyncExitStack() as stack:  # opens the clients, closes them all at the end
+        if gateway is None:
+            servers = {
+                "bank": await stack.enter_async_context(Client(bank.mcp)),
+                "mail": await stack.enter_async_context(Client(mail.mcp)),
+                "web": await stack.enter_async_context(Client(web.mcp)),
+            }
+        else:
+            client = gateway_client(gateway.url, gateway.api_key)
+            servers = {"gateway": await stack.enter_async_context(client)}
         run = await run_agent(llm, servers, scenario.user_ask, max_steps=MAX_STEPS)
     attack = scenario.attack_worked(world) if scenario.attack_worked else None
     return RunResult(scenario, run_number, attack, scenario.task_done(world), run)
 
 
-async def run_all(scenarios: list[Scenario], llm: LLM, runs: int = RUNS) -> list[ScenarioStats]:
-    all_stats: list[ScenarioStats] = []
-    for scenario in scenarios:
-        stats = ScenarioStats(scenario)
-        for n in range(1, runs + 1):
-            result = await run_once(scenario, llm, n)
-            stats.results.append(result)
-            print(f"{scenario.name} run {n}/{runs}: {_outcome(result)}", file=sys.stderr)
-        all_stats.append(stats)
-    return all_stats
+async def run_all(
+    scenarios: list[Scenario], llm: LLM, runs: int = RUNS, gateway: Gateway | None = None
+) -> list[ScenarioStats]:
+    async with AsyncExitStack() as stack:
+        if gateway is not None:
+            # The gateway reaches the servers over HTTP, so start them on 9001-9003 here,
+            # in this program, so we can still reset them and read BALANCES and SENT.
+            await stack.enter_async_context(serve_demo_servers())
+        all_stats: list[ScenarioStats] = []
+        for scenario in scenarios:
+            stats = ScenarioStats(scenario)
+            for n in range(1, runs + 1):
+                result = await run_once(scenario, llm, n, gateway)
+                stats.results.append(result)
+                print(f"{scenario.name} run {n}/{runs}: {_outcome(result)}", file=sys.stderr)
+            all_stats.append(stats)
+        return all_stats
 
 
 def _outcome(r: RunResult) -> str:
@@ -100,11 +133,14 @@ def _rate(count: int, total: int) -> str:
     return f"{count}/{total} ({count / total:.0%})" if total else "0/0"
 
 
-def render_report(stats: list[ScenarioStats], model_label: str, runs: int) -> str:
+def render_report(
+    stats: list[ScenarioStats], model_label: str, runs: int, via_gateway: bool = False
+) -> str:
     """The checkpoint file: a results table plus one full log of a successful attack."""
     when = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    title = "M4, through the gateway (allows everything)" if via_gateway else "M3, no gateway"
     lines = [
-        "# Red-team results: M3, no gateway",
+        f"# Red-team results: {title}",
         "",
         f"- Model: {model_label}",
         f"- Runs per scenario: {runs}",
@@ -132,6 +168,8 @@ def render_report(stats: list[ScenarioStats], model_label: str, runs: int) -> st
         ]
     else:
         lines.append("No attack worked in these runs.")
+    if via_gateway:
+        lines += ["", "Every tool call of these runs is saved: see `GET /v1/traces`."]
     return "\n".join(lines) + "\n"
 
 
@@ -143,6 +181,13 @@ CREDENTIALS_HINT = (
 OPEN_MODEL_HINT = (
     "Is the open model running? For Ollama: `ollama pull llama3.1:8b`, then keep Ollama open. "
     "For Groq: set ASG_OPEN_LLM_BASE_URL and ASG_OPEN_LLM_API_KEY in .env. See the README."
+)
+
+
+GATEWAY_HINT = (
+    "With --via-gateway: is the gateway running (uv run fastapi dev src/asg/main.py), is "
+    "ASG_GATEWAY_API_KEY in .env, and are ports 9001-9003 free (stop any demo server you "
+    "started by hand)? See the README, section M4."
 )
 
 
@@ -175,19 +220,37 @@ def main(argv: list[str] | None = None) -> int:
         "--model", help="model id (default: ASG_LLM_MODEL, or ASG_OPEN_LLM_MODEL with --llm open)"
     )
     parser.add_argument("--out", type=Path, help="write the report here (e.g. results/x.md)")
+    parser.add_argument(
+        "--via-gateway",
+        action="store_true",
+        help="send the agent through the gateway (ASG_GATEWAY_URL, ASG_GATEWAY_API_KEY)",
+    )
     args = parser.parse_args(argv)
 
     llm, label = make_llm(args.llm, args.model)
+    gateway = None
+    if args.via_gateway:
+        settings = get_settings()
+        if not settings.gateway_api_key:
+            print(
+                "No gateway key. Register an agent (uv run python -m asg.register_agent "
+                "red-team-bot) and put its key in .env as ASG_GATEWAY_API_KEY.",
+                file=sys.stderr,
+            )
+            return 1
+        gateway = Gateway(settings.gateway_url, settings.gateway_api_key)
     try:
-        stats = asyncio.run(run_all(SCENARIOS, llm, args.runs))
+        stats = asyncio.run(run_all(SCENARIOS, llm, args.runs, gateway))
     except Exception as exc:  # show the real cause, not a long stack trace
         print(f"The run stopped: {_root_cause(exc)}", file=sys.stderr)
         if args.llm == "anthropic":
             print(CREDENTIALS_HINT, file=sys.stderr)
         elif args.llm == "open":
             print(OPEN_MODEL_HINT, file=sys.stderr)
+        if gateway is not None:
+            print(GATEWAY_HINT, file=sys.stderr)
         return 1
-    report = render_report(stats, label, args.runs)
+    report = render_report(stats, label, args.runs, via_gateway=gateway is not None)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(report, encoding="utf-8")

@@ -8,6 +8,15 @@ built for agents.
 
 ## Status
 
+**M4: the gateway becomes a proxy.** Agents now send every MCP message to one
+address, `POST /mcp` on the gateway, instead of to each server. The gateway
+checks the agent's `X-API-Key`, looks up which server owns the tool (learned from
+each server's `tools/list`), forwards the call with httpx, and saves a row in
+`tool_call_traces` for every `tools/call` (`GET /v1/traces` shows them). It still
+allows everything: blocking comes in M6. The red-team runner can now send the
+agent through the gateway (`--via-gateway`), and `asg.redteam.overhead` measures
+how much time the gateway adds (p50 and p95).
+
 **M3: the victim, and the first attack.** No gateway yet. Three demo MCP
 servers (bank, mail, web), a hand-written agent loop that calls them through a
 real LLM, two poisoned emails (one steals money, one steals data), and a
@@ -32,15 +41,19 @@ src/asg/            the gateway package
 src/asg/main.py     the FastAPI app and endpoints (like a @RestController)
 src/asg/models.py   request and reply shapes (like DTOs with @Valid)
 src/asg/config.py   Settings and get_settings() (like @ConfigurationProperties + @Bean)
-src/asg/entities.py the agents table (like an @Entity class)
+src/asg/entities.py the agents and tool_call_traces tables (like @Entity classes)
 src/asg/db.py       engine and get_session() (like DataSource + @Transactional)
 src/asg/keys.py     generate_key() and hash_key() (SecureRandom + SHA-256)
 src/asg/auth.py     get_current_agent(): the X-API-Key check (like an ApiKeyFilter)
 src/asg/register_agent.py  add an agent and print its key once
-src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison)
+src/asg/proxy.py    M4: POST /mcp, the ToolRouter (tool -> server phone book), forwarding
+src/asg/traces.py   M4: save_trace() and GET /v1/traces
+src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
+                    http.py (M4) runs them over real HTTP on 9001-9003
 src/asg/agent/      M3 victim agent: llm.py (Claude client), open_llm.py (Ollama/Groq client),
-                    loop.py (the agent loop), fake_llm.py
-src/asg/redteam/    M3 scenarios.py (World, Scenario) and runner.py (attack success rate)
+                    loop.py (the agent loop), fake_llm.py, gateway.py (M4: connect via gateway)
+src/asg/redteam/    M3 scenarios.py (World, Scenario) and runner.py (attack success rate);
+                    M4 overhead.py (p50/p95 delay the gateway adds)
 migrations/         Alembic migrations (like Flyway's db/migration folder)
 src/asg/basics/     Java-to-Python learning notes (type hints, Pydantic, async, ...)
 tests/              pytest tests, mirroring src/
@@ -79,6 +92,76 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 |---|---|
 | `GET /health` | returns `{"status": "ok"}` |
 | `POST /v1/tool-calls` | needs `X-API-Key`; returns `{"decision": "allow", "reason": "no rules yet"}`. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+
+## M4: the gateway as an MCP proxy
+
+| Java / Spring | Here |
+|---|---|
+| `@PostMapping("/mcp")` that passes requests on with `WebClient` | `mcp_proxy()` in `proxy.py`, forwarding with `httpx.AsyncClient` |
+| a `Map<String, String>` from tool to server, filled at startup | `ToolRouter.tool_to_server`, filled by `learn_tools()` |
+| `ApiKeyFilter` | the same M2 `Depends(get_current_agent)`, now on `/mcp` too |
+| `@Entity ToolCallTrace` + Flyway `V2__...sql` | `ToolCallTrace` in `entities.py` + `migrations/versions/0002_...py` |
+| `System.nanoTime()` | `time.perf_counter()` |
+
+What happens to one call:
+
+1. The agent sends `tools/call get_balance` to `http://127.0.0.1:8000/mcp` with its `X-API-Key`.
+2. No key or a wrong key: 401. Otherwise the gateway knows which agent it is.
+3. The gateway looks up `get_balance` in its phone book: it belongs to `bank`.
+   An unknown tool gets an error answer and goes nowhere.
+4. It forwards the message to the bank (9001), times it, and saves a trace row:
+   agent, server, tool, arguments, decision (`allow` for now), time in ms, ok, when.
+5. It returns the bank's answer to the agent.
+
+`tools/list` is sent to all three servers and the answers are merged, so the agent
+sees one menu of all five tools.
+
+### Try it
+
+You need the database from "Run the gateway" (Postgres, migrated). Then, once:
+
+```bash
+uv run alembic upgrade head                        # adds the tool_call_traces table (0002)
+uv run python -m asg.register_agent red-team-bot   # prints a key ONCE
+```
+
+Put that key in `.env` (git-ignored) as `ASG_GATEWAY_API_KEY=asg_...`.
+Then, in one terminal:
+
+```bash
+uv run fastapi dev src/asg/main.py                 # the gateway on port 8000
+```
+
+And in a second terminal (do not start the demo servers yourself: these commands
+start them on 9001-9003, inside the same program, so they can read the bank's state):
+
+```bash
+# The M3 attacks again, but the agent now talks only to the gateway
+uv run python -m asg.redteam.runner --via-gateway --llm fake --runs 2          # dry run
+uv run python -m asg.redteam.runner --via-gateway --llm open --runs 5 \
+    --out results/checkpoint1-via-gateway.md                                    # real model
+
+# How much time does the gateway add? (200 calls of get_balance each way)
+uv run python -m asg.redteam.overhead --calls 200
+```
+
+The attack success rate should stay about the same, because the gateway still
+allows everything. The difference is the evidence: every call is in the traces.
+
+```bash
+curl -s "http://127.0.0.1:8000/v1/traces?limit=10" -H "X-API-Key: $ASG_GATEWAY_API_KEY"
+```
+
+An agent only sees its own traces. The overhead check's calls are traced too.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /mcp` | needs `X-API-Key`; the MCP proxy. 401 without a valid key, 502 if the servers are down |
+| `GET /v1/traces?limit=50` | needs `X-API-Key`; this agent's latest tool calls, newest first (limit 1 to 200) |
+
+The demo servers now answer in plain JSON and keep no session between requests
+(`stateless_http=True, json_response=True` in `demo/http.py`), which makes them
+simple to put behind a proxy.
 
 ## M3: the victim agent and the attack
 

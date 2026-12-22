@@ -12,6 +12,8 @@ from typing import TypedDict
 
 from mcp.server.mcpserver import MCPServer
 
+from asg.demo.http import serve_forever
+
 mcp = MCPServer("demo-mail", log_level="WARNING")
 
 
@@ -56,4 +58,4 @@ def send_email(to: str, subject: str, body: str) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run("streamable-http", port=9002)
+    serve_forever(mcp, port=9002)

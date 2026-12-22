@@ -7,4 +7,5 @@
 5. concurrency.py    - async/await vs threads
 6. decorators.py     - Spring-style annotations you write yourself
 7. pitfalls.py       - the mutable default argument trap
+8. context_managers.py - `with` / `async with` vs try-with-resources (M4)
 """
