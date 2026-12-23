@@ -20,7 +20,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 
-from asg import proxy, traces
+from asg import pins, proxy, traces
 from asg.auth import get_current_agent
 from asg.config import Settings, get_settings
 from asg.entities import Agent
@@ -40,6 +40,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Agent Security Gateway", lifespan=lifespan)  # like SpringApplication.run
 app.include_router(proxy.router)  # POST /mcp  (like registering another @RestController)
 app.include_router(traces.router)  # GET /v1/traces
+app.include_router(pins.router)  # M5: GET /v1/tools, POST /v1/tools/{name}/approve
 
 
 @app.get("/health")  # like @GetMapping("/health"); open, no key needed

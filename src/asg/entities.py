@@ -68,3 +68,33 @@ class ToolCallTrace(Base):  # like @Entity @Table(name = "tool_call_traces")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
+
+
+class ToolPin(Base):  # like @Entity @Table(name = "tool_pins")
+    """One row per tool the gateway has seen: its "seal" (M5 step 2).
+
+    The fingerprint is the SHA-256 of the tool's name, description and inputs, taken
+    when the tool was approved. If a server later sends a different description (a
+    "rug pull"), the fingerprints no longer match and the tool goes to quarantine.
+
+    Like package-lock.json's "integrity" field, but for tools instead of packages.
+    """
+
+    __tablename__ = "tool_pins"
+
+    # like @Id String toolName: tool names are unique across servers (the phone book checks)
+    tool_name: Mapped[str] = mapped_column(String(100), primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))  # 64 hex chars of SHA-256
+    # The full approved tool (name, description, inputSchema), so an admin can read
+    # what was approved. The hash only says "something changed", not what.
+    definition: Mapped[dict[str, Any]] = mapped_column(JSON)
+    # What the server sends now, if it differs from `definition` (else None).
+    # Approving a tool makes this the new `definition`.
+    latest_definition: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=None)
+    status: Mapped[str] = mapped_column(String(20))  # "approved" or "quarantined"
+    # Why it is quarantined: "new tool", "changed" or "suspicious words". None if approved.
+    reason: Mapped[str | None] = mapped_column(String(50), default=None)
+    # like @UpdateTimestamp Instant updatedAt
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

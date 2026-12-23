@@ -10,6 +10,8 @@ asg.database-url from application.properties or the environment.
 
 M4: the gateway learns where the three demo MCP servers live (upstream_servers),
 and the runner learns where the gateway is (gateway_url, gateway_api_key).
+
+M5: admin_key guards the "approve a quarantined tool" endpoint.
 """
 
 from functools import lru_cache
@@ -48,6 +50,10 @@ class Settings(BaseSettings):
     # key it sends there. Put ASG_GATEWAY_API_KEY in .env (git-ignored), never in code.
     gateway_url: str = "http://127.0.0.1:8000/mcp"
     gateway_api_key: str = ""
+
+    # M5: the key a human admin sends as X-Admin-Key to approve a quarantined tool.
+    # Empty (the default) means nobody can approve: set ASG_ADMIN_KEY in .env first.
+    admin_key: str = ""
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean

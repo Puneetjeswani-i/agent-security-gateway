@@ -8,6 +8,15 @@ built for agents.
 
 ## Status
 
+**M5: tool pinning and quarantine.** The gateway now remembers every tool it
+has seen: a SHA-256 "fingerprint" of its name, description and inputs, saved in
+the `tool_pins` table with the full definition beside it. On every `tools/list`
+it compares. A tool whose text changed after approval (a rug pull), a tool that
+appears after setup, or one whose description has suspicious words (hidden
+orders, an email address, "password") goes to quarantine: it leaves the menu,
+and a `tools/call` to it gets 403 and a `deny` trace. A human admin approves it
+with `POST /v1/tools/{name}/approve` and an `X-Admin-Key`.
+
 **M4: the gateway becomes a proxy.** Agents now send every MCP message to one
 address, `POST /mcp` on the gateway, instead of to each server. The gateway
 checks the agent's `X-API-Key`, looks up which server owns the tool (learned from
@@ -48,6 +57,7 @@ src/asg/auth.py     get_current_agent(): the X-API-Key check (like an ApiKeyFilt
 src/asg/register_agent.py  add an agent and print its key once
 src/asg/proxy.py    M4: POST /mcp, the ToolRouter (tool -> server phone book), forwarding
 src/asg/traces.py   M4: save_trace() and GET /v1/traces
+src/asg/pins.py     M5: fingerprint(), check_tool(), safe_menu(), looks_suspicious(), approve
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
                     http.py (M4) runs them over real HTTP on 9001-9003
 src/asg/agent/      M3 victim agent: llm.py (Claude client), open_llm.py (Ollama/Groq client),
@@ -92,6 +102,45 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 |---|---|
 | `GET /health` | returns `{"status": "ok"}` |
 | `POST /v1/tool-calls` | needs `X-API-Key`; returns `{"decision": "allow", "reason": "no rules yet"}`. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+
+## M5: tool pinning and quarantine
+
+| Java / Spring | Here |
+|---|---|
+| `MessageDigest.getInstance("SHA-256")` over JSON with sorted keys | `fingerprint()` in `pins.py` (`json.dumps(sort_keys=True)` + `hashlib.sha256`) |
+| `@Entity ToolPin` + Flyway `V3__...sql` | `ToolPin` in `entities.py` + `migrations/versions/0003_...py` |
+| a `ToolPinService` with `check(tool)` | `check_tool()` / `check_tools()` |
+| `tools.stream().filter(...).toList()` | `safe_menu()` |
+| `Pattern.compile(..., CASE_INSENSITIVE)` list | `SUSPICIOUS_RULES` / `looks_suspicious()` |
+| an admin `@PostMapping` behind a role check | `POST /v1/tools/{name}/approve` with `require_admin` |
+
+What happens on each `tools/list` (`check_tool`, one tool at a time):
+
+| What the gateway sees | Result |
+|---|---|
+| No pin yet, table empty (first ever list) | pinned as `approved` (setup) |
+| No pin yet, table already has pins | `quarantined`, reason `new tool` |
+| Pin exists, same fingerprint | stays `approved` |
+| Pin exists, different fingerprint | `quarantined`, reason `changed` (rug pull); old and new text both kept |
+| Description or input text matches a rule | `quarantined`, reason `suspicious words`, even at setup |
+
+"Setup done" is trust on first use, like SSH's `known_hosts`: the first time the
+gateway sees any tools, it trusts them (except flagged ones). From then on, the
+table is not empty, so anything new waits for an admin.
+
+The rule scan is only a word list (ignore instructions, don't tell the user, an
+email address, password / secret / API key). New wording slips past it, which is
+why M6 checks the calls themselves.
+
+### Try it
+
+```bash
+# in .env: ASG_ADMIN_KEY=...  (make one: uv run python -c "import secrets; print(secrets.token_urlsafe(32))")
+curl http://127.0.0.1:8000/v1/tools -H 'X-Admin-Key: ...'              # every pin, status and reason
+curl -X POST http://127.0.0.1:8000/v1/tools/send_email/approve -H 'X-Admin-Key: ...'
+```
+
+No admin key set means nobody can approve (403), on purpose.
 
 ## M4: the gateway as an MCP proxy
 

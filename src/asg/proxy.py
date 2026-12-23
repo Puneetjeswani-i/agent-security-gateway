@@ -8,6 +8,9 @@ Now it calls only the gateway on port 8000. The gateway:
   3. forwards the message there with httpx and returns the answer
   4. saves a trace row for every tools/call (see traces.py)
 
+M5 adds pins (see pins.py): tools/list only shows approved tools, and a
+tools/call to a quarantined tool gets 403 and a "deny" trace, and is not forwarded.
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -31,8 +34,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.db import get_session
-from asg.entities import Agent
+from asg.entities import Agent, ToolPin
 from asg.models import Decision
+from asg.pins import PinStatus, check_tools, safe_menu
 from asg.traces import save_trace
 
 log = logging.getLogger("asg.proxy")  # like LoggerFactory.getLogger(McpProxy.class)
@@ -45,6 +49,7 @@ PASS_ON_HEADERS = ("accept", "content-type")
 JSON_RPC_INTERNAL_ERROR = -32603
 JSON_RPC_PARSE_ERROR = -32700
 JSON_RPC_INVALID_REQUEST = -32600
+JSON_RPC_TOOL_QUARANTINED = -32001  # our own code; JSON-RPC leaves -32000..-32099 for servers
 
 
 def read_reply(resp: httpx.Response) -> dict[str, Any]:
@@ -87,8 +92,10 @@ class ToolRouter:
         self.servers = dict(servers)  # server name -> URL, e.g. "bank" -> ".../9001/mcp"
         self.http = http
         self.tool_to_server: dict[str, str] = {}  # the phone book: "get_balance" -> "bank"
+        self.definitions: dict[str, dict[str, Any]] = {}  # M5: each tool as first learned
         self._ready = False
         self._lock = asyncio.Lock()  # like synchronized: learn the tools only once
+        self.pin_lock = asyncio.Lock()  # M5: one pin check at a time, so no double inserts
 
     async def forward(
         self, server: str, body: Mapping[str, Any], headers: Mapping[str, str] | None = None
@@ -100,6 +107,7 @@ class ToolRouter:
     async def learn_tools(self) -> None:
         """Ask every server tools/list and fill the phone book."""
         tool_to_server: dict[str, str] = {}
+        definitions: dict[str, dict[str, Any]] = {}
         for server in self.servers:
             resp = await self.forward(server, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
             resp.raise_for_status()
@@ -108,7 +116,9 @@ class ToolRouter:
                 if name in tool_to_server:  # two servers with one tool name: refuse to guess
                     raise ValueError(f"{server} and {tool_to_server[name]} both have {name}")
                 tool_to_server[name] = server
+                definitions[name] = tool
         self.tool_to_server = tool_to_server
+        self.definitions = definitions
         log.info("learned %d tools from %d servers", len(tool_to_server), len(self.servers))
 
     async def ensure_ready(self) -> None:
@@ -200,6 +210,10 @@ async def mcp_proxy(
             log.warning("tools/list failed: %s", exc)
             error = rpc_error(rpc_id, JSON_RPC_INTERNAL_ERROR, "the tool servers are not reachable")
             return JSONResponse(error, status.HTTP_502_BAD_GATEWAY)
+        if "result" in reply:
+            # M5: check every tool against its pin; quarantined ones leave the menu.
+            async with tools.pin_lock:
+                reply["result"]["tools"] = await safe_menu(session, reply["result"]["tools"])
         return JSONResponse(reply)
 
     # 2. tools/call: find the owner, forward, time it, save a trace.
@@ -210,6 +224,33 @@ async def mcp_proxy(
         server = tools.server_for(tool)
         if server is None:
             return JSONResponse(tool_error(rpc_id, f"Unknown tool: {tool}"))
+
+        # M5: is this tool approved? Pins are compared on tools/list; here we only read
+        # the pin. If the agent called without ever listing, check every learned tool
+        # that has no pin yet (together, so a first-ever call still counts as setup).
+        async with tools.pin_lock:
+            pin = await session.get(ToolPin, tool)  # like repository.findById(tool)
+            if pin is None:
+                unpinned = [
+                    d for n, d in tools.definitions.items() if await session.get(ToolPin, n) is None
+                ]
+                pins = await check_tools(session, unpinned)
+                pin = next(p for p in pins if p.tool_name == tool)
+        if pin.status != PinStatus.APPROVED:
+            log.warning("agent %s tried quarantined tool %s (%s)", agent.name, tool, pin.reason)
+            await save_trace(
+                session,
+                agent=agent,
+                server=server,
+                tool=tool,
+                arguments=arguments,
+                decision=Decision.DENY,
+                duration_ms=0.0,  # never forwarded, so no server time
+                ok=False,
+            )
+            message = f"Tool {tool} is quarantined ({pin.reason}). An admin must approve it."
+            error = rpc_error(rpc_id, JSON_RPC_TOOL_QUARANTINED, message)
+            return JSONResponse(error, status.HTTP_403_FORBIDDEN)
 
         log.info("agent %s calls %s on %s", agent.name, tool, server)
         start = time.perf_counter()  # like System.nanoTime()
@@ -224,7 +265,7 @@ async def mcp_proxy(
             ok = False
         duration_ms = (time.perf_counter() - start) * 1000
 
-        # Every call is saved, even failed ones. Decision is "allow" until M6 adds rules.
+        # Every call is saved, even failed ones. Approved tools are "allow" until M6 adds rules.
         await save_trace(
             session,
             agent=agent,
