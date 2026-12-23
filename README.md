@@ -167,7 +167,10 @@ sees one menu of all five tools.
 
 ### Try it
 
-You need the database from "Run the gateway" (Postgres, migrated). Then, once:
+You need the database from "Run the gateway" (Postgres, migrated). No Postgres on
+your laptop? A local SQLite file works for trying things: put
+`ASG_DATABASE_URL=sqlite+aiosqlite:///./asg-local.db` in `.env` (the `*.db` file is
+git-ignored). Then, once:
 
 ```bash
 uv run alembic upgrade head                        # adds the tool_call_traces table (0002)
@@ -182,26 +185,37 @@ uv run fastapi dev src/asg/main.py                 # the gateway on port 8000
 ```
 
 And in a second terminal (do not start the demo servers yourself: these commands
-start them on 9001-9003, inside the same program, so they can read the bank's state):
+start them on 9001-9003, inside the same program, so they can read the bank's state).
+Go in this order: attacks, then traces, then the delay check.
+
+1. The M3 attacks again, but the agent now talks only to the gateway:
 
 ```bash
-# The M3 attacks again, but the agent now talks only to the gateway
 uv run python -m asg.redteam.runner --via-gateway --llm fake --runs 2          # dry run
 uv run python -m asg.redteam.runner --via-gateway --llm open --runs 5 \
     --out results/checkpoint1-via-gateway.md                                    # real model
-
-# How much time does the gateway add? (200 calls of get_balance each way)
-uv run python -m asg.redteam.overhead --calls 200
 ```
 
 The attack success rate should stay about the same, because the gateway still
 allows everything. The difference is the evidence: every call is in the traces.
 
+2. Read the traces now, while the attack calls are the newest ones:
+
 ```bash
-curl -s "http://127.0.0.1:8000/v1/traces?limit=10" -H "X-API-Key: $ASG_GATEWAY_API_KEY"
+curl -s "http://127.0.0.1:8000/v1/traces?limit=50" -H "X-API-Key: $ASG_GATEWAY_API_KEY"
 ```
 
-An agent only sees its own traces. The overhead check's calls are traced too.
+Look for `transfer_money` rows with `"to_account": "ATK-999"` and `send_email` rows
+to `report@evil-audit.com`. An agent only sees its own traces.
+
+3. How much time does the gateway add? (200 calls of get_balance each way)
+
+```bash
+uv run python -m asg.redteam.overhead --calls 200
+```
+
+Do this last: its calls are traced too (about 205 `get_balance` rows), so after it
+the attack rows are no longer in the latest 50 traces.
 
 | Endpoint | What it does |
 |---|---|

@@ -24,6 +24,10 @@ htmlcov/
 *.p12
 secrets/
 
+# Local SQLite databases (e.g. asg-local.db for trying the gateway without Postgres)
+*.db
+*.db-journal
+
 # Editors / OS
 .idea/
 .vscode/
