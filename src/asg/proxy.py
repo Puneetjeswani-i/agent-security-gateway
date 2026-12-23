@@ -11,6 +11,11 @@ Now it calls only the gateway on port 8000. The gateway:
 M5 adds pins (see pins.py): tools/list only shows approved tools, and a
 tools/call to a quarantined tool gets 403 and a "deny" trace, and is not forwarded.
 
+M6 adds rules (see policy.py): after the quarantine check, every tools/call is
+judged by policies.yaml. allow -> forwarded. deny -> 403 "Blocked by policy".
+needs_approval -> 403 "Needs a person's approval" (M7 will wait for a person
+instead). The trace is saved BEFORE the 403 goes back, so blocked calls are on record.
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -37,6 +42,7 @@ from asg.db import get_session
 from asg.entities import Agent, ToolPin
 from asg.models import Decision
 from asg.pins import PinStatus, check_tools, safe_menu
+from asg.policy import PolicyFile, evaluate, get_policy
 from asg.traces import save_trace
 
 log = logging.getLogger("asg.proxy")  # like LoggerFactory.getLogger(McpProxy.class)
@@ -50,6 +56,14 @@ JSON_RPC_INTERNAL_ERROR = -32603
 JSON_RPC_PARSE_ERROR = -32700
 JSON_RPC_INVALID_REQUEST = -32600
 JSON_RPC_TOOL_QUARANTINED = -32001  # our own code; JSON-RPC leaves -32000..-32099 for servers
+JSON_RPC_BLOCKED_BY_POLICY = -32002  # M6: a rule said deny
+JSON_RPC_NEEDS_APPROVAL = -32003  # M6: a rule said a person must say yes first
+
+# What the agent is told when a rule stops its call (M6).
+POLICY_STOPS: dict[Decision, tuple[int, str]] = {
+    Decision.DENY: (JSON_RPC_BLOCKED_BY_POLICY, "Blocked by policy"),
+    Decision.NEEDS_APPROVAL: (JSON_RPC_NEEDS_APPROVAL, "Needs a person's approval"),
+}
 
 
 def read_reply(resp: httpx.Response) -> dict[str, Any]:
@@ -181,6 +195,7 @@ async def mcp_proxy(
     agent: Annotated[Agent, Depends(get_current_agent)],  # step 3: 401 without a valid key
     tools: Annotated[ToolRouter, Depends(get_tool_router)],
     session: Annotated[AsyncSession, Depends(get_session)],
+    policy: Annotated[PolicyFile, Depends(get_policy)],  # M6: the rules loaded at startup
 ) -> Response:
     # 0. Read the JSON-RPC message. Like @RequestBody Map<String, Object> body.
     try:
@@ -252,6 +267,25 @@ async def mcp_proxy(
             error = rpc_error(rpc_id, JSON_RPC_TOOL_QUARANTINED, message)
             return JSONResponse(error, status.HTTP_403_FORBIDDEN)
 
+        # M6: ask the rules. Save the trace FIRST, then refuse, so every blocked call is
+        # on record (like saving an audit row before you throw in a Spring service).
+        decision = evaluate(policy, tool, arguments)
+        if decision in POLICY_STOPS:
+            code, words = POLICY_STOPS[decision]
+            log.warning("agent %s: %s for %s (see the trace)", agent.name, decision, tool)
+            await save_trace(
+                session,
+                agent=agent,
+                server=server,
+                tool=tool,
+                arguments=arguments,
+                decision=decision,
+                duration_ms=0.0,  # never forwarded
+                ok=False,
+            )
+            message = f"{words}: the gateway did not run {tool}."
+            return JSONResponse(rpc_error(rpc_id, code, message), status.HTTP_403_FORBIDDEN)
+
         log.info("agent %s calls %s on %s", agent.name, tool, server)
         start = time.perf_counter()  # like System.nanoTime()
         reply: dict[str, Any] | None = None
@@ -265,7 +299,7 @@ async def mcp_proxy(
             ok = False
         duration_ms = (time.perf_counter() - start) * 1000
 
-        # Every call is saved, even failed ones. Approved tools are "allow" until M6 adds rules.
+        # Every call is saved, even failed ones. Only allowed calls get this far.
         await save_trace(
             session,
             agent=agent,

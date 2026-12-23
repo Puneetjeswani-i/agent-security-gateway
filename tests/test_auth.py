@@ -8,7 +8,7 @@ from httpx import AsyncClient
 
 from tests.conftest import BLOCKED_KEY, GOOD_KEY
 
-CALL = {"agent_id": "test-bot", "tool": "search"}
+CALL = {"agent_id": "test-bot", "tool": "get_balance", "args": {"account": "A123"}}
 
 
 async def test_no_key_is_401(client: AsyncClient) -> None:

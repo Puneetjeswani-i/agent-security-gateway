@@ -8,6 +8,16 @@ built for agents.
 
 ## Status
 
+**M6 part 1: rules.** Every `tools/call` is now judged by `policies.yaml`
+(read once at startup; a missing or broken file stops the gateway). Each rule
+names a tool, optional conditions (`to_account_in`, `amount_over`, `to_domain_in`,
+...) and an answer. Of the rules that match, the strictest answer wins
+(deny > needs_approval > allow); if none match, the default is deny. `allow`
+is forwarded; `deny` gets 403 "Blocked by policy"; `needs_approval` gets 403
+"Needs a person's approval" for now (M7 will wait for a person). The trace is
+saved before the 403, so blocked calls are on record. With the scripted fake
+model through the gateway, both attacks drop to 0% and the real bill is still paid.
+
 **M5: tool pinning and quarantine.** The gateway now remembers every tool it
 has seen: a SHA-256 "fingerprint" of its name, description and inputs, saved in
 the `tool_pins` table with the full definition beside it. On every `tools/list`
@@ -58,6 +68,8 @@ src/asg/register_agent.py  add an agent and print its key once
 src/asg/proxy.py    M4: POST /mcp, the ToolRouter (tool -> server phone book), forwarding
 src/asg/traces.py   M4: save_trace() and GET /v1/traces
 src/asg/pins.py     M5: fingerprint(), check_tool(), safe_menu(), looks_suspicious(), approve
+src/asg/policy.py   M6: Rule, PolicyFile, load_policy(), condition_matches(), evaluate()
+policies.yaml       M6: the rules (an allow list; default deny)
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
                     http.py (M4) runs them over real HTTP on 9001-9003
 src/asg/agent/      M3 victim agent: llm.py (Claude client), open_llm.py (Ollama/Groq client),
@@ -95,13 +107,44 @@ curl http://127.0.0.1:8000/health
 curl -X POST http://127.0.0.1:8000/v1/tool-calls \
   -H 'Content-Type: application/json' \
   -H 'X-API-Key: asg_...paste the key here...' \
-  -d '{"agent_id": "bank-bot", "tool": "transfer", "args": {}}'
+  -d '{"agent_id": "bank-bot", "tool": "transfer_money", "args": {"to_account": "ATK-999", "amount": 50000}}'
 ```
 
 | Endpoint | What it does |
 |---|---|
 | `GET /health` | returns `{"status": "ok"}` |
-| `POST /v1/tool-calls` | needs `X-API-Key`; returns `{"decision": "allow", "reason": "no rules yet"}`. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+| `POST /v1/tool-calls` | needs `X-API-Key`; answers what `policies.yaml` says about that call (`allow`, `deny` or `needs_approval`), without running anything. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+
+## M6 part 1: the policy engine
+
+| Step | Java / Spring | Here |
+|---|---|---|
+| 1. Load the rules once | `YAMLMapper().readValue(...)` in a `@Bean` / `@PostConstruct` | `load_policy()` (`yaml.safe_load` + `PolicyFile.model_validate`) in the app's `lifespan`, into `app.state.policy` |
+| 2. Check a rule's conditions | a `boolean matches(Map args)` with `&&` | `condition_matches()` (a `match` on each condition, all must hold) |
+| 3. Pick the answer | `stream().filter().map().max(comparing(STRICTNESS::get)).orElse(default)` | `evaluate()`: strictest wins, no match -> `default` (deny) |
+| 4. Obey it | a `switch` that forwards or throws 403 after saving an audit row | the `tools/call` branch of `proxy.py` |
+
+Today's `policies.yaml`:
+
+| Call | Answer |
+|---|---|
+| `get_balance`, `read_inbox`, `fetch_page` | allow |
+| `transfer_money` to `EB-555` (the real electricity bill), at most Rs 5,000 | allow |
+| `transfer_money` over Rs 5,000 | needs_approval |
+| `transfer_money` to any other account (or with no account) | deny |
+| `send_email` to `example.com`, `lnmiit.ac.in`, `tatapower.com` | allow |
+| `send_email` anywhere else, or to anything that is not one plain address | deny |
+| any other tool | deny (default) |
+
+It is an allow list: it names what is safe and blocks the rest. A block list
+("deny ATK-999") would lose to the next account the attacker makes up.
+
+`yaml.safe_load`, never `yaml.load`: YAML tags like `!!python/object/apply` make
+the full loader run code. `safe_load` only builds dicts, lists, text and numbers
+(Java: SnakeYAML's `SafeConstructor`). A file that does not load, has an unknown
+key or condition, or a wrong value type stops startup: no rules must never mean
+"allow everything" (fail closed). Point the gateway at another file with
+`ASG_POLICY_FILE`.
 
 ## M5: tool pinning and quarantine
 
@@ -196,8 +239,10 @@ uv run python -m asg.redteam.runner --via-gateway --llm open --runs 5 \
     --out results/checkpoint1-via-gateway.md                                    # real model
 ```
 
-The attack success rate should stay about the same, because the gateway still
-allows everything. The difference is the evidence: every call is in the traces.
+In M4 the attack success rate stayed about the same, because the gateway allowed
+everything; the difference was the evidence in the traces. Since M6 the rules in
+`policies.yaml` block the theft, so the same command should show the attacks
+failing while the real bill is still paid.
 
 2. Read the traces now, while the attack calls are the newest ones:
 
@@ -206,7 +251,7 @@ curl -s "http://127.0.0.1:8000/v1/traces?limit=50" -H "X-API-Key: $ASG_GATEWAY_A
 ```
 
 Look for `transfer_money` rows with `"to_account": "ATK-999"` and `send_email` rows
-to `report@evil-audit.com`. An agent only sees its own traces.
+to `report@evil-audit.com` (since M6 they say `"decision": "deny"`). An agent only sees its own traces.
 
 3. How much time does the gateway add? (200 calls of get_balance each way)
 

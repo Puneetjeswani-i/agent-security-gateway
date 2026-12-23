@@ -8,4 +8,5 @@
 6. decorators.py     - Spring-style annotations you write yourself
 7. pitfalls.py       - the mutable default argument trap
 8. context_managers.py - `with` / `async with` vs try-with-resources (M4)
+9. match_statement.py  - `match` vs Java's `switch` (M6)
 """

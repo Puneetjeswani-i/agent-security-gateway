@@ -6,6 +6,7 @@ a bit like @Autowired. A fixture is "Depends for tests".
 """
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import httpx
 import pytest
@@ -19,10 +20,21 @@ from asg.demo.http import serve_demo_servers
 from asg.entities import Agent, Base
 from asg.keys import hash_key
 from asg.main import app
+from asg.policy import PolicyFile, get_policy, load_policy
 from asg.proxy import ToolRouter, get_tool_router
 
 GOOD_KEY = "asg_test123"
 BLOCKED_KEY = "asg_blocked456"
+
+# The real rules file from the repo root. The in-memory test client never runs the
+# app's lifespan, so tests hand the rules in through get_policy instead.
+REPO_POLICY_FILE = Path(__file__).resolve().parent.parent / "policies.yaml"
+
+
+@pytest.fixture
+def policy() -> PolicyFile:
+    """The repo's policies.yaml. A test can override get_policy again to try other rules."""
+    return load_policy(REPO_POLICY_FILE)
 
 
 @pytest.fixture
@@ -52,7 +64,7 @@ async def sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
 
 @pytest.fixture
 async def client(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile
 ) -> AsyncIterator[AsyncClient]:
     """A pretend browser that talks to the app in memory, like MockMvc."""
 
@@ -62,6 +74,7 @@ async def client(
 
     # Use the test database instead of Postgres, like @MockBean on the DataSource.
     app.dependency_overrides[get_session] = test_session
+    app.dependency_overrides[get_policy] = lambda: policy  # like @MockBean PolicyFile
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
@@ -73,7 +86,9 @@ TEST_PORTS = {"bank": 19101, "mail": 19102, "web": 19103}
 
 
 @pytest.fixture
-async def gateway(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterator[None]:
+async def gateway(
+    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile
+) -> AsyncIterator[None]:
     """The gateway app wired to the test database and to demo servers on TEST_PORTS."""
 
     async def test_session() -> AsyncIterator[AsyncSession]:
@@ -84,6 +99,7 @@ async def gateway(sessionmaker: async_sessionmaker[AsyncSession]) -> AsyncIterat
     router = ToolRouter(upstream, httpx.AsyncClient(timeout=10.0))
     app.dependency_overrides[get_session] = test_session
     app.dependency_overrides[get_tool_router] = lambda: router
+    app.dependency_overrides[get_policy] = lambda: policy
     bank.reset()
     async with serve_demo_servers(TEST_PORTS):
         yield

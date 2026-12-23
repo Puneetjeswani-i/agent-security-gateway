@@ -12,9 +12,12 @@ M4: the gateway learns where the three demo MCP servers live (upstream_servers),
 and the runner learns where the gateway is (gateway_url, gateway_api_key).
 
 M5: admin_key guards the "approve a quarantined tool" endpoint.
+
+M6: policy_file is where the rules live (policies.yaml, read once at startup).
 """
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -54,6 +57,10 @@ class Settings(BaseSettings):
     # M5: the key a human admin sends as X-Admin-Key to approve a quarantined tool.
     # Empty (the default) means nobody can approve: set ASG_ADMIN_KEY in .env first.
     admin_key: str = ""
+
+    # M6: the rules file, read once at startup (ASG_POLICY_FILE). A relative path is
+    # from the folder you start the gateway in, like spring.config.location.
+    policy_file: Path = Path("policies.yaml")
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean

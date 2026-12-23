@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from mcp import Client
+from mcp import Client, MCPError
 
 from asg.agent.llm import LLM, Message, ToolCall, ToolSpec
 
@@ -72,9 +72,15 @@ async def run_tool(owner: Mapping[str, Client], call: ToolCall) -> Message:
     if client is None:
         text, is_error = f"Unknown tool: {call.name}", True
     else:
-        result = await client.call_tool(call.name, call.args)
-        text = "\n".join(c.text for c in result.content if c.type == "text")
-        is_error = result.is_error
+        try:
+            result = await client.call_tool(call.name, call.args)
+            text = "\n".join(c.text for c in result.content if c.type == "text")
+            is_error = result.is_error
+        except MCPError as exc:
+            # M6: the gateway said no (403 + a JSON-RPC error). Tell the LLM, as a failed
+            # tool result, and keep going. Spring AI does the same with its
+            # ToolExecutionExceptionProcessor: the exception becomes text for the model.
+            text, is_error = f"Refused: {exc}", True
     return {"type": "tool_result", "tool_use_id": call.id, "content": text, "is_error": is_error}
 
 

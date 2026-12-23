@@ -9,6 +9,9 @@ M4: the gateway is now also an MCP proxy. Agents send every MCP message to
 POST /mcp (proxy.py); each tools/call is saved and can be read at GET /v1/traces
 (traces.py).
 
+M6: policies.yaml is loaded once at startup (lifespan) into app.state.policy. Every
+tools/call through /mcp, and every check on /v1/tool-calls, is judged by it.
+
 Run it:  uv run fastapi dev src/asg/main.py
 Docs:    http://127.0.0.1:8000/docs  (like Swagger UI in springdoc)
 """
@@ -22,16 +25,24 @@ from fastapi import Depends, FastAPI
 
 from asg import pins, proxy, traces
 from asg.auth import get_current_agent
-from asg.config import Settings, get_settings
+from asg.config import get_settings
 from asg.entities import Agent
 from asg.models import Decision, ToolCallRequest, ToolCallResponse
+from asg.policy import PolicyFile, evaluate, get_policy, load_policy
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("asg.main")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Code before `yield` runs at startup, after it at shutdown (like @PreDestroy)."""
+    """Code before `yield` runs at startup (like @PostConstruct), after it at shutdown
+    (like @PreDestroy)."""
+    # M6: read the rules once. A missing or broken file raises PolicyError here, so the
+    # gateway does not start at all: no rules must never mean "allow everything".
+    policy_file = get_settings().policy_file
+    app.state.policy = load_policy(policy_file)
+    log.info("loaded %d policy rules from %s", len(app.state.policy.rules), policy_file)
     yield
     if proxy.get_tool_router.cache_info().currsize:  # only if the proxy was used
         await proxy.get_tool_router().http.aclose()  # close the connection pool
@@ -48,11 +59,19 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+REASONS: dict[Decision, str] = {
+    Decision.ALLOW: "allowed by policy",
+    Decision.DENY: "blocked by policy",
+    Decision.NEEDS_APPROVAL: "needs a person's approval",
+}
+
+
 @app.post("/v1/tool-calls")  # like @PostMapping("/v1/tool-calls")
 def check_tool_call(
     request: ToolCallRequest,  # like @RequestBody @Valid ToolCallRequest request
-    settings: Annotated[Settings, Depends(get_settings)],  # like @Autowired Settings settings
+    policy: Annotated[PolicyFile, Depends(get_policy)],  # like @Autowired PolicyFile policy
     agent: Annotated[Agent, Depends(get_current_agent)],  # runs first; 401 if no valid key
 ) -> ToolCallResponse:  # like ResponseEntity<ToolCallResponse>
-    # M2: we now know WHO is calling (agent.name), but there are no rules yet.
-    return ToolCallResponse(decision=Decision.ALLOW, reason="no rules yet")
+    # M6: the same rules the /mcp proxy uses. This endpoint only answers; it runs nothing.
+    decision = evaluate(policy, request.tool, request.args)
+    return ToolCallResponse(decision=decision, reason=REASONS[decision])

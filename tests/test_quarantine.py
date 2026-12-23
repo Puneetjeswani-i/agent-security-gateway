@@ -93,8 +93,9 @@ async def menu(client: AsyncClient) -> list[str]:
     return [t["name"] for t in r.json()["result"]["tools"]]
 
 
-async def call(client: AsyncClient, name: str) -> httpx.Response:
-    body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name}}
+async def call(client: AsyncClient, name: str, **args: Any) -> httpx.Response:
+    params = {"name": name, "arguments": args}
+    body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": params}
     return await client.post("/mcp", json=body, headers=KEY)
 
 
@@ -258,7 +259,8 @@ async def test_approve_seals_the_new_version(
     assert pin.latest_definition is None
     # Back on the menu, and calls go through again.
     assert "transfer_money" in await menu(client)
-    assert (await call(client, "transfer_money")).status_code == 200
+    bill = {"from_account": "A123", "to_account": "EB-555", "amount": 1200.0}  # M6 allows it
+    assert (await call(client, "transfer_money", **bill)).status_code == 200
 
 
 async def test_admin_can_read_every_pin(client: AsyncClient, servers: FakeServers) -> None:

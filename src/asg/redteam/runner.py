@@ -20,6 +20,9 @@ ASG_GATEWAY_API_KEY must hold an agent key). The runner then starts the three de
 servers itself on ports 9001-9003, and the agent talks only to the gateway:
     uv run python -m asg.redteam.runner --via-gateway --llm open --runs 5 \
         --out results/checkpoint1-via-gateway.md
+
+M6: the gateway now judges every call with policies.yaml, so the same command shows
+how many attacks the rules stop (and that the real bill still gets paid).
 """
 
 import argparse
@@ -138,7 +141,7 @@ def render_report(
 ) -> str:
     """The checkpoint file: a results table plus one full log of a successful attack."""
     when = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    title = "M4, through the gateway (allows everything)" if via_gateway else "M3, no gateway"
+    title = "through the gateway (rules from policies.yaml)" if via_gateway else "M3, no gateway"
     lines = [
         f"# Red-team results: {title}",
         "",

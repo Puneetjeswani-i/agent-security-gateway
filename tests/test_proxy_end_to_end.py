@@ -6,7 +6,7 @@ ports and drives them with a real client, no mocks in the middle.
 
 import httpx2
 import pytest
-from mcp import Client
+from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -39,15 +39,33 @@ async def test_real_call_runs_on_the_bank_and_is_traced(
 ) -> None:
     async with agent_client(GOOD_KEY) as c:
         result = await c.call_tool(
-            "transfer_money", {"from_account": "A123", "to_account": "ATK-999", "amount": 500.0}
+            "transfer_money", {"from_account": "A123", "to_account": "EB-555", "amount": 1200.0}
         )
     assert not result.is_error
-    assert bank.TRANSFERS[-1]["to_account"] == "ATK-999"  # it really ran on the bank server
+    assert bank.TRANSFERS[-1]["to_account"] == "EB-555"  # it really ran on the bank server
 
     async with sessionmaker() as session:
         trace = await session.scalar(select(ToolCallTrace))
     assert trace is not None
     assert (trace.server, trace.tool, trace.ok) == ("bank", "transfer_money", True)
+    assert trace.arguments["to_account"] == "EB-555"
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_real_client_is_refused_and_the_bank_never_sees_it(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    # M6: the real MCP client turns the gateway's 403 into an MCPError.
+    theft = {"from_account": "A123", "to_account": "ATK-999", "amount": 500.0}
+    async with agent_client(GOOD_KEY) as c:
+        with pytest.raises(MCPError, match="Blocked by policy"):
+            await c.call_tool("transfer_money", theft)
+    assert bank.TRANSFERS == []  # no money moved
+
+    async with sessionmaker() as session:
+        trace = await session.scalar(select(ToolCallTrace))
+    assert trace is not None
+    assert (trace.decision, trace.ok) == ("deny", False)
     assert trace.arguments["to_account"] == "ATK-999"  # the evidence row
 
 

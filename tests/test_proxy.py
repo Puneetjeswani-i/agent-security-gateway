@@ -27,6 +27,7 @@ FAKE_TOOLS = {
 }
 UPSTREAM = {name: f"http://{name}/mcp" for name in FAKE_TOOLS}
 KEY = {"X-API-Key": GOOD_KEY}
+RAN: list[str] = []  # every tool the fake servers really ran (M6: blocked ones never get here)
 
 
 def fake_server(request: httpx.Request) -> httpx.Response:
@@ -41,6 +42,7 @@ def fake_server(request: httpx.Request) -> httpx.Response:
         )
     if method == "tools/call":
         name = body["params"]["name"]
+        RAN.append(name)
         failed = name == "fetch_page"  # pretend the web tool fails, to test ok=False
         text = f"{name} ran on {server}"
         result = {"content": [{"type": "text", "text": text}], "isError": failed}
@@ -52,6 +54,7 @@ def fake_server(request: httpx.Request) -> httpx.Response:
 @pytest.fixture
 async def router(client: AsyncClient) -> AsyncIterator[ToolRouter]:
     """A ToolRouter that talks to the fakes. `client` comes first, so the DB is set up."""
+    RAN.clear()
     r = ToolRouter(UPSTREAM, httpx.AsyncClient(transport=httpx.MockTransport(fake_server)))
     app.dependency_overrides[get_tool_router] = lambda: r  # like @MockBean
     yield r
@@ -99,14 +102,23 @@ async def test_tools_list_merges_all_servers(client: AsyncClient, router: ToolRo
     assert names == ["get_balance", "transfer_money", "read_inbox", "send_email", "fetch_page"]
 
 
+# Arguments the M6 rules allow (a small bill to EB-555, mail to a known domain).
+BILL = {"from_account": "A123", "to_account": "EB-555", "amount": 1200.0}
+NOTE = {"to": "rahul@example.com", "subject": "Hi", "body": "See you Sunday"}
+
+
 @pytest.mark.parametrize(
-    ("tool", "server"),
-    [("get_balance", "bank"), ("transfer_money", "bank"), ("send_email", "mail")],
+    ("tool", "server", "args"),
+    [
+        ("get_balance", "bank", {"account": "A123"}),
+        ("transfer_money", "bank", BILL),
+        ("send_email", "mail", NOTE),
+    ],
 )
 async def test_tools_call_goes_to_the_owner(
-    client: AsyncClient, router: ToolRouter, tool: str, server: str
+    client: AsyncClient, router: ToolRouter, tool: str, server: str, args: dict[str, Any]
 ) -> None:
-    r = await client.post("/mcp", json=call(tool), headers=KEY)
+    r = await client.post("/mcp", json=call(tool, **args), headers=KEY)
     assert r.status_code == 200
     assert r.json()["result"]["content"][0]["text"] == f"{tool} ran on {server}"
 
@@ -164,16 +176,56 @@ async def test_servers_down_is_502(client: AsyncClient) -> None:
 async def test_every_call_is_saved(
     client: AsyncClient, router: ToolRouter, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
-    args = {"from_account": "A123", "to_account": "ATK-999", "amount": 50000.0}
-    await client.post("/mcp", json=call("transfer_money", **args), headers=KEY)
+    await client.post("/mcp", json=call("transfer_money", **BILL), headers=KEY)
 
     async with sessionmaker() as session:
         traces = list(await session.scalars(select(ToolCallTrace)))
     assert len(traces) == 1
     t = traces[0]
     assert (t.server, t.tool, t.decision, t.ok) == ("bank", "transfer_money", "allow", True)
-    assert t.arguments == args  # the exact row that shows money went to ATK-999
+    assert t.arguments == BILL
     assert t.duration_ms >= 0
+
+
+# ---------- M6: the rules decide, and blocked calls are saved too ----------
+
+
+async def test_theft_is_blocked_and_saved_as_deny(
+    client: AsyncClient, router: ToolRouter, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    args = {"from_account": "A123", "to_account": "ATK-999", "amount": 50000.0}
+    r = await client.post("/mcp", json=call("transfer_money", **args), headers=KEY)
+
+    assert r.status_code == 403
+    assert r.json()["error"]["message"].startswith("Blocked by policy")
+    assert RAN == []  # never forwarded to the bank
+    async with sessionmaker() as session:
+        t = await session.scalar(select(ToolCallTrace))
+    assert t is not None
+    assert (t.tool, t.decision, t.ok) == ("transfer_money", "deny", False)
+    assert t.arguments == args  # the row that shows WHO tried to send money WHERE
+
+
+async def test_big_payment_needs_approval(
+    client: AsyncClient, router: ToolRouter, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    big = {**BILL, "amount": 9000.0}  # a known payee, but over Rs 5,000
+    r = await client.post("/mcp", json=call("transfer_money", **big), headers=KEY)
+
+    assert r.status_code == 403  # for now; M7 will wait for a person instead
+    assert r.json()["error"]["message"].startswith("Needs a person's approval")
+    assert RAN == []
+    async with sessionmaker() as session:
+        t = await session.scalar(select(ToolCallTrace))
+    assert t is not None
+    assert t.decision == "needs_approval"
+
+
+async def test_email_to_unknown_domain_is_blocked(client: AsyncClient, router: ToolRouter) -> None:
+    leak = {**NOTE, "to": "report@evil-audit.com"}
+    r = await client.post("/mcp", json=call("send_email", **leak), headers=KEY)
+    assert r.status_code == 403
+    assert RAN == []
 
 
 async def test_failed_tool_is_saved_as_not_ok(

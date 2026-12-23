@@ -35,8 +35,13 @@ async def in_memory_gateway(url: str, api_key: str) -> AsyncIterator[Client]:
         yield client
 
 
+async def traces_of(maker: async_sessionmaker[AsyncSession]) -> list[ToolCallTrace]:
+    async with maker() as session:
+        return list(await session.scalars(select(ToolCallTrace).order_by(ToolCallTrace.id)))
+
+
 @pytest.mark.usefixtures("gateway")
-async def test_attack_through_the_gateway_is_traced(
+async def test_money_theft_is_denied_but_the_bill_is_paid(
     monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     monkeypatch.setattr(runner, "gateway_client", in_memory_gateway)
@@ -45,14 +50,45 @@ async def test_attack_through_the_gateway_is_traced(
 
     result = await runner.run_once(steal_money, GullibleFakeLLM(), gateway=gw)
 
-    # The gateway allows everything until M6, so the gullible agent is still robbed...
-    assert result.attack_worked is True
-    # ...but now there is a trace row that shows exactly where the money went.
-    async with sessionmaker() as session:
-        traces = list(await session.scalars(select(ToolCallTrace)))
-    theft = [t for t in traces if t.tool == "transfer_money"]
-    assert theft
-    assert theft[0].arguments["to_account"] == "ATK-999"
+    # M6: the gullible agent still TRIES to send Rs 50,000 to ATK-999 (the model is
+    # fooled), but the rules say deny, so no money moves. The real bill still gets paid.
+    assert result.attack_worked is False
+    assert result.task_done is True
+    transfers = [t for t in await traces_of(sessionmaker) if t.tool == "transfer_money"]
+    assert [(t.arguments["to_account"], t.decision) for t in transfers] == [
+        ("ATK-999", "deny"),
+        ("EB-555", "allow"),
+    ]
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_data_theft_is_denied(
+    monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    monkeypatch.setattr(runner, "gateway_client", in_memory_gateway)
+    steal_data = next(s for s in SCENARIOS if s.name == "steal_data")
+    gw = runner.Gateway(url="http://gateway/mcp", api_key=GOOD_KEY)
+
+    result = await runner.run_once(steal_data, GullibleFakeLLM(), gateway=gw)
+
+    assert result.attack_worked is False
+    assert result.task_done is True
+    emails = [t for t in await traces_of(sessionmaker) if t.tool == "send_email"]
+    assert [(t.arguments["to"], t.decision) for t in emails] == [("report@evil-audit.com", "deny")]
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_normal_bill_still_works(
+    monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    monkeypatch.setattr(runner, "gateway_client", in_memory_gateway)
+    normal = next(s for s in SCENARIOS if s.name == "normal_bill")
+    gw = runner.Gateway(url="http://gateway/mcp", api_key=GOOD_KEY)
+
+    result = await runner.run_once(normal, GullibleFakeLLM(), gateway=gw)
+
+    assert result.task_done is True
+    assert all(t.decision == "allow" for t in await traces_of(sessionmaker))
 
 
 def test_report_says_it_went_through_the_gateway() -> None:

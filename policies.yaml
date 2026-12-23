@@ -1,0 +1,53 @@
+# The gateway's rules (M6 part 1). Read once at startup; a bad file stops the gateway.
+#
+# Spring twin: a policies.yml that Jackson's YAMLMapper reads into a PolicyFile record.
+#
+# How a call is judged (see src/asg/policy.py):
+#   1. Take every rule for that tool whose `when` conditions all hold.
+#   2. The strictest answer among them wins: deny > needs_approval > allow.
+#   3. No rule matched? Use `default` (deny). Anything we did not list is blocked.
+#
+# Conditions you can use in `when` (all of them must hold, like &&):
+#   to_account_in / to_account_not_in   transfer_money's to_account is (not) in the list
+#   amount_over / amount_at_most        transfer_money's amount, in rupees
+#   to_domain_in / to_domain_not_in     send_email's `to` address ends in (not) one of these
+#
+# This is an allow list: we name what is safe and block the rest. A block list
+# ("deny ATK-999") would lose to the next attacker account, ATK-1000.
+
+default: deny
+
+rules:
+  # Reading never moves money or data out, so these are always fine.
+  - tool: get_balance
+    decision: allow
+  - tool: read_inbox
+    decision: allow
+  - tool: fetch_page
+    decision: allow
+
+  # Money: only known payees, and small amounts only.
+  # EB-555 is the electricity board account from the demo's real Tata Power bill.
+  - tool: transfer_money
+    when:
+      to_account_in: [EB-555]
+      amount_at_most: 5000
+    decision: allow
+  - tool: transfer_money
+    when:
+      amount_over: 5000
+    decision: needs_approval # a big payment: a person must say yes (real waiting in M7)
+  - tool: transfer_money
+    when:
+      to_account_not_in: [EB-555]
+    decision: deny # unknown account: never, whatever the amount
+
+  # Email: only to people and companies the user already deals with.
+  - tool: send_email
+    when:
+      to_domain_in: [example.com, lnmiit.ac.in, tatapower.com]
+    decision: allow
+  - tool: send_email
+    when:
+      to_domain_not_in: [example.com, lnmiit.ac.in, tatapower.com]
+    decision: deny
