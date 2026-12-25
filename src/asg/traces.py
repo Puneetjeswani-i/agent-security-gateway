@@ -29,6 +29,7 @@ async def save_trace(
     decision: Decision,
     duration_ms: float,
     ok: bool,
+    reason: str | None = None,  # M6 part 2: why it was stopped, if it was
 ) -> ToolCallTrace:
     """Write one trace row. Like traceRepository.save(new ToolCallTrace(...))."""
     trace = ToolCallTrace(
@@ -39,6 +40,7 @@ async def save_trace(
         decision=decision.value,
         duration_ms=duration_ms,
         ok=ok,
+        reason=reason,
     )
     session.add(trace)
     await session.commit()
@@ -59,6 +61,7 @@ class TraceOut(BaseModel):
     decision: Decision
     duration_ms: float
     ok: bool
+    reason: str | None
     created_at: datetime
 
 

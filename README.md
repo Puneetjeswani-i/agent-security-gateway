@@ -8,6 +8,17 @@ built for agents.
 
 ## Status
 
+**M6 part 2: limits.** Two checks the rules cannot do, because they look at one
+call at a time. A speed limit per agent and tool (a token bucket: 5 calls in a
+burst, then one every 2 s); over it, `429 Too many calls` with a `Retry-After`
+header. And a daily money limit per agent (Rs 10,000 a day, India time, counted in
+paise); a transfer that would pass it gets 403. Both counts live in Redis, each
+check is one Lua script (so two calls at once cannot both slip through), and if
+Redis is down the gateway refuses calls (503) instead of letting them through.
+Order on every `tools/call`: speed limit, quarantine, rules, daily limit, forward.
+Traces now have a `reason` column: `rate_limited`, `daily_limit`, `policy`,
+`quarantined` or `limits_unavailable`.
+
 **M6 part 1: rules.** Every `tools/call` is now judged by `policies.yaml`
 (read once at startup; a missing or broken file stops the gateway). Each rule
 names a tool, optional conditions (`to_account_in`, `amount_over`, `to_domain_in`,
@@ -69,6 +80,7 @@ src/asg/proxy.py    M4: POST /mcp, the ToolRouter (tool -> server phone book), f
 src/asg/traces.py   M4: save_trace() and GET /v1/traces
 src/asg/pins.py     M5: fingerprint(), check_tool(), safe_menu(), looks_suspicious(), approve
 src/asg/policy.py   M6: Rule, PolicyFile, load_policy(), condition_matches(), evaluate()
+src/asg/limits.py   M6 part 2: TokenBucket, the two Lua scripts, Limiter (speed + daily money)
 policies.yaml       M6: the rules (an allow list; default deny)
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
                     http.py (M4) runs them over real HTTP on 9001-9003
@@ -83,12 +95,17 @@ tests/              pytest tests, mirroring src/
 
 ## Run the gateway
 
-It needs a Postgres database. One quick way, with Docker:
+It needs a Postgres database and (since M6 part 2) Redis. One quick way, with Docker:
 
 ```bash
 docker run -d --name asg-db -p 5432:5432 \
   -e POSTGRES_USER=asg -e POSTGRES_PASSWORD=asg -e POSTGRES_DB=asg postgres:16
+docker run -d --name asg-redis -p 6379:6379 redis:7
 ```
+
+On Windows without Docker, Memurai's free Developer edition is a Redis that runs as
+a Windows service on port 6379. Both are free. Without Redis the gateway still
+starts, but refuses every `tools/call` with 503 (it never skips its limits).
 
 Then:
 
@@ -114,6 +131,38 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 |---|---|
 | `GET /health` | returns `{"status": "ok"}` |
 | `POST /v1/tool-calls` | needs `X-API-Key`; answers what `policies.yaml` says about that call (`allow`, `deny` or `needs_approval`), without running anything. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+
+## M6 part 2: speed limits and a daily money limit
+
+| Step | Java / Spring | Here |
+|---|---|---|
+| 1. Token bucket per agent + tool | Bucket4j `Bucket` with `Bandwidth.classic(5, Refill.greedy(1, 2s))` | `TokenBucket.allow(now)`; over the limit -> 429 + `Retry-After`, trace `rate_limited` |
+| 2. Keep it in Redis | Bucket4j's Redis backend, or `RedisScript<List>` run by `StringRedisTemplate` | hash `bucket:{agent}:{tool}` (`tokens`, `ts`), refill-and-take in one Lua script, `EXPIRE 60` |
+| 3. Daily money limit | a `@Service` with `RedisScript<Long>` and `BigDecimal` -> paise | key `spend:{agent}:{YYYY-MM-DD}` (India date); Lua: over -> -1, else `INCRBY` + `EXPIRE` 2 days; `DECRBY` gives it back |
+| 4. Property tests | jqwik `@Property` | Hypothesis `@given`, on fakeredis (which runs the real Lua) |
+
+Why each choice:
+
+- **Lua, not GET then SET.** Two calls at the same moment could both read "4 tokens"
+  and both take one. Redis runs a script whole, with nothing in between.
+- **Money in paise, never floats.** `to_paise()` turns rupees into a whole number with
+  `Decimal` (like `new BigDecimal(String)`); a part of a paisa rounds up.
+- **Reserve before, refund after.** The money is set aside before the bank runs, so two
+  transfers at once cannot both squeeze under the limit. It is given back only when the
+  bank answers that it failed. If the bank never answers (timeout), it stays counted:
+  the money may have moved.
+- **Fail closed.** Redis down means 503 for every `tools/call`, never "no limits".
+
+New settings (all optional, in `.env`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ASG_REDIS_URL` | `redis://localhost:6379/0` | where the limits live |
+| `ASG_RATE_LIMIT_CAPACITY` | `5` | calls to one tool in a burst |
+| `ASG_RATE_LIMIT_REFILL_PER_SECOND` | `0.5` | one more call every 2 s |
+| `ASG_DAILY_LIMIT_PAISE` | `1000000` | Rs 10,000 per agent per day |
+
+Run `uv run alembic upgrade head` once more: migration 0004 adds the trace `reason`.
 
 ## M6 part 1: the policy engine
 
@@ -261,6 +310,11 @@ uv run python -m asg.redteam.overhead --calls 200
 
 Do this last: its calls are traced too (about 205 `get_balance` rows), so after it
 the attack rows are no longer in the latest 50 traces.
+
+Since M6 part 2 the speed limit stops this after 5 quick calls. To measure, start the
+gateway with a roomy limit for that run only, e.g. `ASG_RATE_LIMIT_CAPACITY=1000` and
+`ASG_RATE_LIMIT_REFILL_PER_SECOND=100`. The same goes for `--llm fake` dry runs: the
+fake model calls with no pause, so the default limit (rightly) refuses some of its calls.
 
 | Endpoint | What it does |
 |---|---|

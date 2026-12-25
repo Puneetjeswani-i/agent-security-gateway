@@ -59,11 +59,14 @@ class ToolCallTrace(Base):  # like @Entity @Table(name = "tool_call_traces")
     tool: Mapped[str] = mapped_column(String(100))
     # JSON column, like @JdbcTypeCode(SqlTypes.JSON) Map<String, Object> arguments
     arguments: Mapped[dict[str, Any]] = mapped_column(JSON)
-    decision: Mapped[str] = mapped_column(String(20))  # always "allow" until M6
+    decision: Mapped[str] = mapped_column(String(20))  # allow, deny or needs_approval
     duration_ms: Mapped[float] = mapped_column(
         Float
     )  # time for the real server to answer, in milliseconds
     ok: Mapped[bool]  # False if the server failed or the tool returned an error
+    # M6 part 2: why a call was stopped: "quarantined", "policy", "rate_limited",
+    # "daily_limit" or "limits_unavailable". None when it was allowed.
+    reason: Mapped[str | None] = mapped_column(String(30), default=None)
     # like @CreationTimestamp Instant createdAt; the database fills it in
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True

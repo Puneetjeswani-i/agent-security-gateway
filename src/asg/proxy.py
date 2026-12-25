@@ -16,6 +16,15 @@ judged by policies.yaml. allow -> forwarded. deny -> 403 "Blocked by policy".
 needs_approval -> 403 "Needs a person's approval" (M7 will wait for a person
 instead). The trace is saved BEFORE the 403 goes back, so blocked calls are on record.
 
+M6 part 2 adds limits (see limits.py), so a tools/call now passes four gates in order:
+  1. speed limit: too many calls to one tool -> 429 "Too many calls" (trace: rate_limited)
+  2. quarantine (M5) and rules (M6 part 1), as before
+  3. daily money limit: a transfer that would take today's total past Rs 10,000 -> 403
+     (trace: daily_limit). The money is set aside BEFORE the bank call, and given back
+     only if the bank clearly says the transfer failed.
+  4. forward to the real server
+If Redis cannot be reached, calls are refused (503), never let through unchecked.
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -34,12 +43,14 @@ from typing import Annotated, Any
 import httpx
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.db import get_session
 from asg.entities import Agent, ToolPin
+from asg.limits import MONEY_TOOLS, Limiter, Reservation, get_limiter, to_paise
 from asg.models import Decision
 from asg.pins import PinStatus, check_tools, safe_menu
 from asg.policy import PolicyFile, evaluate, get_policy
@@ -58,6 +69,9 @@ JSON_RPC_INVALID_REQUEST = -32600
 JSON_RPC_TOOL_QUARANTINED = -32001  # our own code; JSON-RPC leaves -32000..-32099 for servers
 JSON_RPC_BLOCKED_BY_POLICY = -32002  # M6: a rule said deny
 JSON_RPC_NEEDS_APPROVAL = -32003  # M6: a rule said a person must say yes first
+JSON_RPC_RATE_LIMITED = -32004  # M6 part 2: too many calls, try again later
+JSON_RPC_DAILY_LIMIT = -32005  # M6 part 2: today's money limit would be passed
+JSON_RPC_LIMITS_UNAVAILABLE = -32006  # M6 part 2: Redis is down, so nothing is let through
 
 # What the agent is told when a rule stops its call (M6).
 POLICY_STOPS: dict[Decision, tuple[int, str]] = {
@@ -175,6 +189,36 @@ class ToolRouter:
         return next(iter(self.servers))
 
 
+async def refuse(
+    session: AsyncSession,
+    *,
+    agent: Agent,
+    server: str,
+    tool: str,
+    arguments: dict[str, Any],
+    decision: Decision,
+    reason: str,
+    reply: dict[str, Any],
+    http_status: int,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    """Save a trace for a call we stop, THEN answer. Every refusal goes through here,
+    so none can skip the record. Like an audit row saved before `throw` in Spring."""
+    log.warning("agent %s: %s %s (%s)", agent.name, decision, tool, reason)
+    await save_trace(
+        session,
+        agent=agent,
+        server=server,
+        tool=tool,
+        arguments=arguments,
+        decision=decision,
+        duration_ms=0.0,  # never forwarded, so no server time
+        ok=False,
+        reason=reason,
+    )
+    return JSONResponse(reply, http_status, headers=headers)
+
+
 @lru_cache  # one router (and one connection pool) for the whole app, like a @Bean
 def get_tool_router() -> ToolRouter:
     return ToolRouter(get_settings().upstream_servers, httpx.AsyncClient(timeout=30.0))
@@ -196,6 +240,7 @@ async def mcp_proxy(
     tools: Annotated[ToolRouter, Depends(get_tool_router)],
     session: Annotated[AsyncSession, Depends(get_session)],
     policy: Annotated[PolicyFile, Depends(get_policy)],  # M6: the rules loaded at startup
+    limiter: Annotated[Limiter, Depends(get_limiter)],  # M6 part 2: limits kept in Redis
 ) -> Response:
     # 0. Read the JSON-RPC message. Like @RequestBody Map<String, Object> body.
     try:
@@ -239,6 +284,38 @@ async def mcp_proxy(
         server = tools.server_for(tool)
         if server is None:
             return JSONResponse(tool_error(rpc_id, f"Unknown tool: {tool}"))
+        # Everything we need to save a trace for a stopped call, in one place.
+        who = {"agent": agent, "server": server, "tool": tool, "arguments": arguments}
+        limits_down = rpc_error(
+            rpc_id, JSON_RPC_LIMITS_UNAVAILABLE, "The gateway cannot check its limits right now."
+        )
+
+        # M6 part 2, gate 1: the speed limit, before any other work. A flood of calls
+        # should cost the gateway as little as possible.
+        try:
+            rate = await limiter.allow_call(agent.name, tool, time.time())
+        except RedisError as exc:
+            log.error("Redis is not reachable, refusing %s: %s", tool, exc)
+            return await refuse(
+                session,
+                **who,
+                decision=Decision.DENY,
+                reason="limits_unavailable",
+                reply=limits_down,
+                http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        if not rate.allowed:
+            wait = rate.retry_after_seconds
+            message = f"Too many calls to {tool}. Try again in {wait} s."
+            return await refuse(
+                session,
+                **who,
+                decision=Decision.DENY,
+                reason="rate_limited",
+                reply=rpc_error(rpc_id, JSON_RPC_RATE_LIMITED, message),
+                http_status=status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"Retry-After": str(wait)},  # like ResponseEntity.header("Retry-After")
+            )
 
         # M5: is this tool approved? Pins are compared on tools/list; here we only read
         # the pin. If the agent called without ever listing, check every learned tool
@@ -252,39 +329,70 @@ async def mcp_proxy(
                 pins = await check_tools(session, unpinned)
                 pin = next(p for p in pins if p.tool_name == tool)
         if pin.status != PinStatus.APPROVED:
-            log.warning("agent %s tried quarantined tool %s (%s)", agent.name, tool, pin.reason)
-            await save_trace(
-                session,
-                agent=agent,
-                server=server,
-                tool=tool,
-                arguments=arguments,
-                decision=Decision.DENY,
-                duration_ms=0.0,  # never forwarded, so no server time
-                ok=False,
-            )
             message = f"Tool {tool} is quarantined ({pin.reason}). An admin must approve it."
-            error = rpc_error(rpc_id, JSON_RPC_TOOL_QUARANTINED, message)
-            return JSONResponse(error, status.HTTP_403_FORBIDDEN)
+            return await refuse(
+                session,
+                **who,
+                decision=Decision.DENY,
+                reason="quarantined",
+                reply=rpc_error(rpc_id, JSON_RPC_TOOL_QUARANTINED, message),
+                http_status=status.HTTP_403_FORBIDDEN,
+            )
 
         # M6: ask the rules. Save the trace FIRST, then refuse, so every blocked call is
         # on record (like saving an audit row before you throw in a Spring service).
         decision = evaluate(policy, tool, arguments)
         if decision in POLICY_STOPS:
             code, words = POLICY_STOPS[decision]
-            log.warning("agent %s: %s for %s (see the trace)", agent.name, decision, tool)
-            await save_trace(
+            return await refuse(
                 session,
-                agent=agent,
-                server=server,
-                tool=tool,
-                arguments=arguments,
+                **who,
                 decision=decision,
-                duration_ms=0.0,  # never forwarded
-                ok=False,
+                reason="policy",
+                reply=rpc_error(rpc_id, code, f"{words}: the gateway did not run {tool}."),
+                http_status=status.HTTP_403_FORBIDDEN,
             )
-            message = f"{words}: the gateway did not run {tool}."
-            return JSONResponse(rpc_error(rpc_id, code, message), status.HTTP_403_FORBIDDEN)
+
+        # M6 part 2, gate 3: the daily money limit. Set the money aside NOW, before the
+        # bank runs, so two transfers at the same moment cannot both squeeze under it.
+        reservation: Reservation | None = None
+        if tool in MONEY_TOOLS:
+            paise = to_paise(arguments.get(MONEY_TOOLS[tool]))
+            over_limit = rpc_error(
+                rpc_id,
+                JSON_RPC_DAILY_LIMIT,
+                f"Daily money limit: the gateway did not run {tool}.",
+            )
+            if paise is None:  # no amount we can count: never guess, refuse
+                return await refuse(
+                    session,
+                    **who,
+                    decision=Decision.DENY,
+                    reason="daily_limit",
+                    reply=over_limit,
+                    http_status=status.HTTP_403_FORBIDDEN,
+                )
+            try:
+                reservation = await limiter.reserve(agent.name, paise)
+            except RedisError as exc:
+                log.error("Redis is not reachable, refusing %s: %s", tool, exc)
+                return await refuse(
+                    session,
+                    **who,
+                    decision=Decision.DENY,
+                    reason="limits_unavailable",
+                    reply=limits_down,
+                    http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            if reservation is None:
+                return await refuse(
+                    session,
+                    **who,
+                    decision=Decision.DENY,
+                    reason="daily_limit",
+                    reply=over_limit,
+                    http_status=status.HTTP_403_FORBIDDEN,
+                )
 
         log.info("agent %s calls %s on %s", agent.name, tool, server)
         start = time.perf_counter()  # like System.nanoTime()
@@ -298,6 +406,15 @@ async def mcp_proxy(
             log.warning("%s failed on %s: %s", tool, server, exc)
             ok = False
         duration_ms = (time.perf_counter() - start) * 1000
+
+        # The bank ANSWERED that the transfer failed (no money, bad account): give the
+        # money back. If it never answered (timeout), keep it counted: the money may have
+        # moved, and the safe mistake is to count it twice, not zero times.
+        if reservation is not None and reply is not None and not ok:
+            try:
+                await limiter.refund(reservation)
+            except RedisError as exc:
+                log.error("could not give back %d paise: %s", reservation.paise, exc)
 
         # Every call is saved, even failed ones. Only allowed calls get this far.
         await save_trace(

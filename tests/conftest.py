@@ -8,6 +8,7 @@ a bit like @Autowired. A fixture is "Depends for tests".
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import fakeredis
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -19,6 +20,7 @@ from asg.demo import bank
 from asg.demo.http import serve_demo_servers
 from asg.entities import Agent, Base
 from asg.keys import hash_key
+from asg.limits import Limiter, get_limiter
 from asg.main import app
 from asg.policy import PolicyFile, get_policy, load_policy
 from asg.proxy import ToolRouter, get_tool_router
@@ -35,6 +37,30 @@ REPO_POLICY_FILE = Path(__file__).resolve().parent.parent / "policies.yaml"
 def policy() -> PolicyFile:
     """The repo's policies.yaml. A test can override get_policy again to try other rules."""
     return load_policy(REPO_POLICY_FILE)
+
+
+def fake_limiter(
+    capacity: int = 5, refill_per_second: float = 0.5, daily_limit_paise: int = 10_000_00
+) -> Limiter:
+    """A Limiter on a fresh in-memory Redis (fakeredis runs the real Lua scripts).
+
+    Like an embedded Redis in a Spring test. Each call gets its own FakeServer, so no
+    two tests share counts.
+    """
+    redis = fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer())
+    return Limiter(
+        redis,
+        capacity=capacity,
+        refill_per_second=refill_per_second,
+        daily_limit_paise=daily_limit_paise,
+    )
+
+
+@pytest.fixture
+def limiter() -> Limiter:
+    """Roomy limits, so tests about other things never trip them. Tests about the limits
+    (test_limits.py) override get_limiter with the real defaults."""
+    return fake_limiter(capacity=10_000, refill_per_second=10_000, daily_limit_paise=10**12)
 
 
 @pytest.fixture
@@ -64,7 +90,7 @@ async def sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
 
 @pytest.fixture
 async def client(
-    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile
+    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile, limiter: Limiter
 ) -> AsyncIterator[AsyncClient]:
     """A pretend browser that talks to the app in memory, like MockMvc."""
 
@@ -75,6 +101,7 @@ async def client(
     # Use the test database instead of Postgres, like @MockBean on the DataSource.
     app.dependency_overrides[get_session] = test_session
     app.dependency_overrides[get_policy] = lambda: policy  # like @MockBean PolicyFile
+    app.dependency_overrides[get_limiter] = lambda: limiter  # M6 part 2: no real Redis
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
@@ -87,7 +114,7 @@ TEST_PORTS = {"bank": 19101, "mail": 19102, "web": 19103}
 
 @pytest.fixture
 async def gateway(
-    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile
+    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile, limiter: Limiter
 ) -> AsyncIterator[None]:
     """The gateway app wired to the test database and to demo servers on TEST_PORTS."""
 
@@ -100,6 +127,7 @@ async def gateway(
     app.dependency_overrides[get_session] = test_session
     app.dependency_overrides[get_tool_router] = lambda: router
     app.dependency_overrides[get_policy] = lambda: policy
+    app.dependency_overrides[get_limiter] = lambda: limiter
     bank.reset()
     async with serve_demo_servers(TEST_PORTS):
         yield

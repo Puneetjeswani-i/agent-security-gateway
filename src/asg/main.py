@@ -12,6 +12,9 @@ POST /mcp (proxy.py); each tools/call is saved and can be read at GET /v1/traces
 M6: policies.yaml is loaded once at startup (lifespan) into app.state.policy. Every
 tools/call through /mcp, and every check on /v1/tool-calls, is judged by it.
 
+M6 part 2: /mcp also applies a speed limit and a daily money limit, kept in Redis
+(limits.py). /v1/tool-calls only answers what the rules say, so it uses no limits.
+
 Run it:  uv run fastapi dev src/asg/main.py
 Docs:    http://127.0.0.1:8000/docs  (like Swagger UI in springdoc)
 """
@@ -23,7 +26,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 
-from asg import pins, proxy, traces
+from asg import limits, pins, proxy, traces
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.entities import Agent
@@ -46,6 +49,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     if proxy.get_tool_router.cache_info().currsize:  # only if the proxy was used
         await proxy.get_tool_router().http.aclose()  # close the connection pool
+    if limits.get_limiter.cache_info().currsize:  # M6 part 2: close the Redis pool
+        await limits.get_limiter().aclose()
 
 
 app = FastAPI(title="Agent Security Gateway", lifespan=lifespan)  # like SpringApplication.run

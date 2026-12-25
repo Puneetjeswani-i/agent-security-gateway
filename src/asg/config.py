@@ -14,6 +14,9 @@ and the runner learns where the gateway is (gateway_url, gateway_api_key).
 M5: admin_key guards the "approve a quarantined tool" endpoint.
 
 M6: policy_file is where the rules live (policies.yaml, read once at startup).
+
+M6 part 2: redis_url is where the speed limits and daily money totals live, plus the
+limits themselves (5 calls in a burst, then one every 2 s; Rs 10,000 a day per agent).
 """
 
 from functools import lru_cache
@@ -61,6 +64,12 @@ class Settings(BaseSettings):
     # M6: the rules file, read once at startup (ASG_POLICY_FILE). A relative path is
     # from the folder you start the gateway in, like spring.config.location.
     policy_file: Path = Path("policies.yaml")
+
+    # M6 part 2: limits (see limits.py). Like spring.data.redis.url plus three @Value fields.
+    redis_url: str = "redis://localhost:6379/0"
+    rate_limit_capacity: int = 5  # calls an agent may make to one tool in a burst
+    rate_limit_refill_per_second: float = 0.5  # then one more call every 2 seconds
+    daily_limit_paise: int = 10_000_00  # Rs 10,000 per agent per day (India time), in paise
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean
