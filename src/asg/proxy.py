@@ -25,6 +25,13 @@ M6 part 2 adds limits (see limits.py), so a tools/call now passes four gates in 
   4. forward to the real server
 If Redis cannot be reached, calls are refused (503), never let through unchecked.
 
+M7 adds human approval (see approvals.py). When the rules answer needs_approval, the
+call is no longer refused at once: it is parked and waits (up to 2 minutes) for an
+admin to press approve or deny. Approved -> it goes on to the daily money limit and the
+bank, like any allowed call. Denied -> 403 (trace: denied_by_human). Nobody answered
+-> 403 (trace: approval_timeout). The daily limit is checked AFTER the approval, so two
+parked transfers that both get approved still cannot pass the limit together.
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -46,6 +53,7 @@ from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from asg.approvals import ApprovalBox, ApprovalError, ApprovalStatus, get_approval_box
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.db import get_session
@@ -68,15 +76,16 @@ JSON_RPC_PARSE_ERROR = -32700
 JSON_RPC_INVALID_REQUEST = -32600
 JSON_RPC_TOOL_QUARANTINED = -32001  # our own code; JSON-RPC leaves -32000..-32099 for servers
 JSON_RPC_BLOCKED_BY_POLICY = -32002  # M6: a rule said deny
-JSON_RPC_NEEDS_APPROVAL = -32003  # M6: a rule said a person must say yes first
+JSON_RPC_NOT_APPROVED = -32003  # M7: a person said no, or nobody answered in time
 JSON_RPC_RATE_LIMITED = -32004  # M6 part 2: too many calls, try again later
 JSON_RPC_DAILY_LIMIT = -32005  # M6 part 2: today's money limit would be passed
 JSON_RPC_LIMITS_UNAVAILABLE = -32006  # M6 part 2: Redis is down, so nothing is let through
+JSON_RPC_APPROVAL_UNAVAILABLE = -32007  # M7: the approval ticket could not be saved
 
-# What the agent is told when a rule stops its call (M6).
-POLICY_STOPS: dict[Decision, tuple[int, str]] = {
-    Decision.DENY: (JSON_RPC_BLOCKED_BY_POLICY, "Blocked by policy"),
-    Decision.NEEDS_APPROVAL: (JSON_RPC_NEEDS_APPROVAL, "Needs a person's approval"),
+# What the agent is told when a person did not approve its call (M7), and the trace reason.
+NOT_APPROVED: dict[ApprovalStatus, tuple[str, str]] = {
+    ApprovalStatus.DENIED: ("denied_by_human", "Denied by a person"),
+    ApprovalStatus.EXPIRED: ("approval_timeout", "Nobody approved it in time"),
 }
 
 
@@ -241,6 +250,7 @@ async def mcp_proxy(
     session: Annotated[AsyncSession, Depends(get_session)],
     policy: Annotated[PolicyFile, Depends(get_policy)],  # M6: the rules loaded at startup
     limiter: Annotated[Limiter, Depends(get_limiter)],  # M6 part 2: limits kept in Redis
+    approvals: Annotated[ApprovalBox, Depends(get_approval_box)],  # M7: calls waiting for a person
 ) -> Response:
     # 0. Read the JSON-RPC message. Like @RequestBody Map<String, Object> body.
     try:
@@ -342,16 +352,47 @@ async def mcp_proxy(
         # M6: ask the rules. Save the trace FIRST, then refuse, so every blocked call is
         # on record (like saving an audit row before you throw in a Spring service).
         decision = evaluate(policy, tool, arguments)
-        if decision in POLICY_STOPS:
-            code, words = POLICY_STOPS[decision]
+        if decision == Decision.DENY:
+            message = f"Blocked by policy: the gateway did not run {tool}."
             return await refuse(
                 session,
                 **who,
                 decision=decision,
                 reason="policy",
-                reply=rpc_error(rpc_id, code, f"{words}: the gateway did not run {tool}."),
+                reply=rpc_error(rpc_id, JSON_RPC_BLOCKED_BY_POLICY, message),
                 http_status=status.HTTP_403_FORBIDDEN,
             )
+
+        # M7: a rule said "ask a person first". Park the call and wait for an admin's
+        # answer, or the timeout. Anything but a clear yes is a no (fail closed).
+        approved_by_human = False
+        if decision == Decision.NEEDS_APPROVAL:
+            try:
+                outcome = await approvals.park(session, **who)
+            except ApprovalError as exc:
+                log.error("cannot ask a person about %s: %s", tool, exc)
+                message = f"The gateway cannot ask a person right now: it did not run {tool}."
+                return await refuse(
+                    session,
+                    **who,
+                    decision=Decision.DENY,
+                    reason="approval_unavailable",
+                    reply=rpc_error(rpc_id, JSON_RPC_APPROVAL_UNAVAILABLE, message),
+                    http_status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            if outcome != ApprovalStatus.APPROVED:
+                reason, words = NOT_APPROVED.get(outcome, NOT_APPROVED[ApprovalStatus.EXPIRED])
+                return await refuse(
+                    session,
+                    **who,
+                    decision=Decision.DENY,
+                    reason=reason,
+                    reply=rpc_error(
+                        rpc_id, JSON_RPC_NOT_APPROVED, f"{words}: the gateway did not run {tool}."
+                    ),
+                    http_status=status.HTTP_403_FORBIDDEN,
+                )
+            approved_by_human = True  # a person said yes: go on like an allowed call
 
         # M6 part 2, gate 3: the daily money limit. Set the money aside NOW, before the
         # bank runs, so two transfers at the same moment cannot both squeeze under it.
@@ -426,6 +467,7 @@ async def mcp_proxy(
             decision=Decision.ALLOW,
             duration_ms=duration_ms,
             ok=ok,
+            reason="approved_by_human" if approved_by_human else None,  # M7
         )
         if reply is None:
             error = rpc_error(rpc_id, JSON_RPC_INTERNAL_ERROR, f"server {server} did not answer")

@@ -15,6 +15,10 @@ tools/call through /mcp, and every check on /v1/tool-calls, is judged by it.
 M6 part 2: /mcp also applies a speed limit and a daily money limit, kept in Redis
 (limits.py). /v1/tool-calls only answers what the rules say, so it uses no limits.
 
+M7: a call the rules mark needs_approval now waits on /mcp for an admin
+(approvals.py: GET /v1/approvals, POST /v1/approvals/{id}/approve or /deny, and the
+live feed GET /v1/approvals/stream). /v1/tool-calls still only answers the decision.
+
 Run it:  uv run fastapi dev src/asg/main.py
 Docs:    http://127.0.0.1:8000/docs  (like Swagger UI in springdoc)
 """
@@ -26,7 +30,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 
-from asg import limits, pins, proxy, traces
+from asg import approvals, limits, pins, proxy, traces
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.entities import Agent
@@ -57,6 +61,7 @@ app = FastAPI(title="Agent Security Gateway", lifespan=lifespan)  # like SpringA
 app.include_router(proxy.router)  # POST /mcp  (like registering another @RestController)
 app.include_router(traces.router)  # GET /v1/traces
 app.include_router(pins.router)  # M5: GET /v1/tools, POST /v1/tools/{name}/approve
+app.include_router(approvals.router)  # M7: /v1/approvals, approve, deny and the live feed
 
 
 @app.get("/health")  # like @GetMapping("/health"); open, no key needed

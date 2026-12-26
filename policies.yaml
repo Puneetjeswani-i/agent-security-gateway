@@ -31,12 +31,12 @@ rules:
   - tool: transfer_money
     when:
       to_account_in: [EB-555]
-      amount_at_most: 5000
+      amount_at_most: 2000
     decision: allow
   - tool: transfer_money
     when:
-      amount_over: 5000
-    decision: needs_approval # a big payment: a person must say yes (real waiting in M7)
+      amount_over: 2000
+    decision: needs_approval # a big payment: the call waits for a person (M7, approvals.py)
   - tool: transfer_money
     when:
       to_account_not_in: [EB-555]

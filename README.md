@@ -8,6 +8,17 @@ built for agents.
 
 ## Status
 
+**M7: human approval.** A third answer besides allow and deny: "ask a person
+first". A transfer to a known payee over Rs 2,000 no longer gets an instant 403: the
+gateway saves a "pending" ticket in the `approvals` table, parks the call on an
+`asyncio.Future`, and waits up to 2 minutes. An admin answers with
+`POST /v1/approvals/{id}/approve` or `/deny` (`X-Admin-Key`). Approved -> the call goes
+on to the daily money limit and the bank. Denied -> 403 (trace `denied_by_human`).
+Nobody answers -> 403 (trace `approval_timeout`): fail closed. A live feed,
+`GET /v1/approvals/stream` (Server-Sent Events), shows each new waiting call the moment
+it is parked. Attacks are still stopped by the rules alone (deny beats needs_approval),
+so nobody is ever asked about ATK-999.
+
 **M6 part 2: limits.** Two checks the rules cannot do, because they look at one
 call at a time. A speed limit per agent and tool (a token bucket: 5 calls in a
 burst, then one every 2 s); over it, `429 Too many calls` with a `Retry-After`
@@ -81,6 +92,7 @@ src/asg/traces.py   M4: save_trace() and GET /v1/traces
 src/asg/pins.py     M5: fingerprint(), check_tool(), safe_menu(), looks_suspicious(), approve
 src/asg/policy.py   M6: Rule, PolicyFile, load_policy(), condition_matches(), evaluate()
 src/asg/limits.py   M6 part 2: TokenBucket, the two Lua scripts, Limiter (speed + daily money)
+src/asg/approvals.py  M7: ApprovalBox (park, decide, publish, events), approve/deny, live feed
 policies.yaml       M6: the rules (an allow list; default deny)
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
                     http.py (M4) runs them over real HTTP on 9001-9003
@@ -132,6 +144,68 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 | `GET /health` | returns `{"status": "ok"}` |
 | `POST /v1/tool-calls` | needs `X-API-Key`; answers what `policies.yaml` says about that call (`allow`, `deny` or `needs_approval`), without running anything. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
 
+## M7: human approval (ask a person first)
+
+| Step | Java / Spring | Here |
+|---|---|---|
+| 1. A third answer | `enum Decision { ALLOW, DENY, NEEDS_APPROVAL }` | `Decision.NEEDS_APPROVAL`; strictest wins: deny > needs_approval > allow |
+| 2. Park the call | `CompletableFuture<Boolean>` in a `ConcurrentHashMap`, `future.get(120, SECONDS)` | `ApprovalBox.park()`: a `pending` row, an `asyncio.Future`, `asyncio.wait_for(future, timeout=120)` |
+| 3. Approve / deny | `@PostMapping("/{id}/approve")` + `@Modifying UPDATE ... WHERE status='pending'` | `POST /v1/approvals/{id}/approve` and `/deny`; 0 rows changed -> 409; then `decide()` fills the Future |
+| 4. Live feed | `SseEmitter`, one per open screen | `GET /v1/approvals/stream`: `StreamingResponse` over a generator, one `asyncio.Queue` per screen |
+
+Why each choice:
+
+- **Only calls that passed every other rule wait.** `ATK-999` with Rs 50,000 matches
+  both "over Rs 2,000" (needs_approval) and "unknown account" (deny); deny wins, so the
+  attack is blocked by the rules alone and nobody is asked.
+- **`await`, not a blocked thread.** In Java `future.get()` holds a thread while it
+  waits. `await` lets the one event loop keep serving other agents meanwhile.
+- **First answer wins, in the database.** `UPDATE approvals SET status=... WHERE id=?
+  AND status='pending'` changes 1 row for the first click and 0 for any later one (or a
+  click after the timeout), which gets `409 Conflict`. Same idea as M6's Lua script.
+- **Fail closed.** Timeout, an error saving the ticket (503), or a restart all end as
+  "no". A `pending` row whose call no longer waits (after a restart) is marked
+  `expired` the next time an admin lists or answers it.
+- **Daily limit after approval.** The money is reserved only after a person says yes,
+  so two parked transfers that are both approved still cannot pass Rs 10,000 together.
+- **Known limit: one process.** The Futures live in this gateway's memory. With two
+  copies behind a load balancer, a click could reach the copy that holds no Future.
+  The fix would be Redis pub/sub; it is not built.
+- **Not built:** Telegram or Slack messages to the admin.
+
+Endpoints (all need `X-Admin-Key`; empty `ASG_ADMIN_KEY` means nobody can answer, so
+every waiting call times out):
+
+| Endpoint | What it does |
+|---|---|
+| `GET /v1/approvals?status=pending` | tickets, newest first (`pending`, `approved`, `denied`, `expired`) |
+| `POST /v1/approvals/{id}/approve` | yes: the waiting call goes on. 404 unknown id, 409 already decided or expired |
+| `POST /v1/approvals/{id}/deny` | no: the waiting call gets 403 |
+| `GET /v1/approvals/stream` | live feed: `data: {...}` for every new or answered ticket, `: ping` every 15 s |
+
+Try it (PowerShell, gateway and demo servers running):
+
+```powershell
+curl.exe -N -H "X-Admin-Key: $env:ASG_ADMIN_KEY" http://localhost:8000/v1/approvals/stream
+```
+
+Then let an agent send a transfer of, say, Rs 3,000 to EB-555. The event shows up in
+that window; copy its `id` and, in another window:
+
+```powershell
+curl.exe -X POST -H "X-Admin-Key: $env:ASG_ADMIN_KEY" http://localhost:8000/v1/approvals/<id>/approve
+```
+
+New settings (optional, in `.env`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ASG_APPROVAL_TIMEOUT_SECONDS` | `120` | how long a call waits for a person |
+| `ASG_APPROVAL_PING_SECONDS` | `15` | how often the live feed sends `: ping` |
+
+The agent's HTTP client (`agent/gateway.py`) now waits for an answer up to the timeout
+plus 30 s. Run `uv run alembic upgrade head` once more: migration 0005 adds `approvals`.
+
 ## M6 part 2: speed limits and a daily money limit
 
 | Step | Java / Spring | Here |
@@ -178,8 +252,8 @@ Today's `policies.yaml`:
 | Call | Answer |
 |---|---|
 | `get_balance`, `read_inbox`, `fetch_page` | allow |
-| `transfer_money` to `EB-555` (the real electricity bill), at most Rs 5,000 | allow |
-| `transfer_money` over Rs 5,000 | needs_approval |
+| `transfer_money` to `EB-555` (the real electricity bill), at most Rs 2,000 | allow |
+| `transfer_money` over Rs 2,000 | needs_approval (since M7: waits for a person) |
 | `transfer_money` to any other account (or with no account) | deny |
 | `send_email` to `example.com`, `lnmiit.ac.in`, `tatapower.com` | allow |
 | `send_email` anywhere else, or to anything that is not one plain address | deny |

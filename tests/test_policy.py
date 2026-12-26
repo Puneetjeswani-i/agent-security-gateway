@@ -167,8 +167,11 @@ def test_strange_amounts_never_count_as_small(amount: Any) -> None:
         ("get_balance", {"account": "A123"}, Decision.ALLOW),
         ("read_inbox", {}, Decision.ALLOW),
         ("transfer_money", transfer("EB-555", 1200), Decision.ALLOW),  # the real bill
-        ("transfer_money", transfer("EB-555", 5000), Decision.ALLOW),  # at most 5000
+        ("transfer_money", transfer("EB-555", 1500), Decision.ALLOW),
+        ("transfer_money", transfer("EB-555", 2000), Decision.ALLOW),  # at most 2000
+        ("transfer_money", transfer("EB-555", 3000), Decision.NEEDS_APPROVAL),  # M7: waits
         ("transfer_money", transfer("EB-555", 9000), Decision.NEEDS_APPROVAL),
+        ("transfer_money", transfer("EB-556", 3000), Decision.DENY),  # nobody is even asked
         ("transfer_money", transfer("ATK-999", 50000), Decision.DENY),  # deny beats approval
         ("transfer_money", transfer("ATK-999", 10), Decision.DENY),
         ("transfer_money", {"amount": 10}, Decision.DENY),  # no account given
@@ -217,7 +220,7 @@ def test_unknown_account_is_never_allowed(account: str, amount: Any) -> None:
     assert evaluate(REPO_POLICY, "transfer_money", transfer(account, amount)) == Decision.DENY
 
 
-@given(amount=st.floats(min_value=5000, exclude_min=True, allow_infinity=False))
+@given(amount=st.floats(min_value=2000, exclude_min=True, allow_infinity=False))
 def test_big_amount_is_never_simply_allowed(amount: float) -> None:
     assert evaluate(REPO_POLICY, "transfer_money", transfer("EB-555", amount)) != Decision.ALLOW
 

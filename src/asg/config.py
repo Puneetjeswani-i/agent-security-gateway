@@ -17,6 +17,9 @@ M6: policy_file is where the rules live (policies.yaml, read once at startup).
 
 M6 part 2: redis_url is where the speed limits and daily money totals live, plus the
 limits themselves (5 calls in a burst, then one every 2 s; Rs 10,000 a day per agent).
+
+M7: how long a call that needs a person's approval waits (2 minutes), and how often
+the live feed of waiting calls sends a "still here" line (every 15 s).
 """
 
 from functools import lru_cache
@@ -70,6 +73,10 @@ class Settings(BaseSettings):
     rate_limit_capacity: int = 5  # calls an agent may make to one tool in a burst
     rate_limit_refill_per_second: float = 0.5  # then one more call every 2 seconds
     daily_limit_paise: int = 10_000_00  # Rs 10,000 per agent per day (India time), in paise
+
+    # M7: human approval (see approvals.py). Like two @Value fields with defaults.
+    approval_timeout_seconds: float = 120.0  # nobody answers in 2 minutes -> denied
+    approval_ping_seconds: float = 15.0  # ": ping" on the live feed, so proxies keep it open
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean

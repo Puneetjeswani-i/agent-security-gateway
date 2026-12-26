@@ -66,6 +66,8 @@ class ToolCallTrace(Base):  # like @Entity @Table(name = "tool_call_traces")
     ok: Mapped[bool]  # False if the server failed or the tool returned an error
     # M6 part 2: why a call was stopped: "quarantined", "policy", "rate_limited",
     # "daily_limit" or "limits_unavailable". None when it was allowed.
+    # M7 adds "denied_by_human", "approval_timeout", "approval_unavailable", and
+    # "approved_by_human" on a call that ran because a person said yes.
     reason: Mapped[str | None] = mapped_column(String(30), default=None)
     # like @CreationTimestamp Instant createdAt; the database fills it in
     created_at: Mapped[datetime] = mapped_column(
@@ -101,3 +103,28 @@ class ToolPin(Base):  # like @Entity @Table(name = "tool_pins")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class Approval(Base):  # like @Entity @Table(name = "approvals")
+    """One "ask a person first" ticket (M7 step 2): the token number at the counter.
+
+    A tools/call that a rule marks needs_approval gets a row here with status "pending".
+    An admin answers it (approved / denied), or the wait runs out (expired). The status
+    only ever moves away from "pending" once: every change is
+    UPDATE ... WHERE status = 'pending', so the first answer wins and later ones get 409.
+    """
+
+    __tablename__ = "approvals"
+
+    # A random UUID as text, like @Id String id = UUID.randomUUID().toString().
+    # Random, so nobody can guess the next ticket's id.
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agents.id"), index=True)
+    server: Mapped[str] = mapped_column(String(50))
+    tool: Mapped[str] = mapped_column(String(100))
+    arguments: Mapped[dict[str, Any]] = mapped_column(JSON)
+    # "pending", "approved", "denied" or "expired"
+    status: Mapped[str] = mapped_column(String(20), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # When a person answered or the wait ran out. None while pending.
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)

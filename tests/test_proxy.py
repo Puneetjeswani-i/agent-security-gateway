@@ -14,6 +14,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from asg.approvals import ApprovalBox
 from asg.entities import ToolCallTrace
 from asg.main import app
 from asg.proxy import ToolRouter, get_tool_router, read_reply
@@ -206,19 +207,25 @@ async def test_theft_is_blocked_and_saved_as_deny(
     assert t.arguments == args  # the row that shows WHO tried to send money WHERE
 
 
-async def test_big_payment_needs_approval(
-    client: AsyncClient, router: ToolRouter, sessionmaker: async_sessionmaker[AsyncSession]
+async def test_big_payment_waits_and_is_refused_if_nobody_answers(
+    client: AsyncClient,
+    router: ToolRouter,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    approval_box: ApprovalBox,
 ) -> None:
-    big = {**BILL, "amount": 9000.0}  # a known payee, but over Rs 5,000
+    # M7: a known payee, but over Rs 2,000, so the call waits for a person.
+    # Nobody answers here (see test_approvals.py for the buttons), so it is refused.
+    approval_box.timeout_seconds = 0.1
+    big = {**BILL, "amount": 9000.0}
     r = await client.post("/mcp", json=call("transfer_money", **big), headers=KEY)
 
-    assert r.status_code == 403  # for now; M7 will wait for a person instead
-    assert r.json()["error"]["message"].startswith("Needs a person's approval")
+    assert r.status_code == 403
+    assert r.json()["error"]["message"].startswith("Nobody approved it in time")
     assert RAN == []
     async with sessionmaker() as session:
         t = await session.scalar(select(ToolCallTrace))
     assert t is not None
-    assert t.decision == "needs_approval"
+    assert (t.decision, t.reason) == ("deny", "approval_timeout")
 
 
 async def test_email_to_unknown_domain_is_blocked(client: AsyncClient, router: ToolRouter) -> None:

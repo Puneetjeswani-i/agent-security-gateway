@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from asg.approvals import ApprovalBox, get_approval_box
 from asg.db import get_session
 from asg.demo import bank
 from asg.demo.http import serve_demo_servers
@@ -64,6 +65,13 @@ def limiter() -> Limiter:
 
 
 @pytest.fixture
+def approval_box() -> ApprovalBox:
+    """M7: a fresh box of waiting calls per test, with a short wait (2 s, not 2 minutes),
+    so a test that forgets to answer still ends quickly. Timeout tests make their own."""
+    return ApprovalBox(timeout_seconds=2.0, ping_seconds=15.0)
+
+
+@pytest.fixture
 async def sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     """A throwaway database in memory (SQLite), like @DataJpaTest with H2.
 
@@ -90,7 +98,10 @@ async def sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
 
 @pytest.fixture
 async def client(
-    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile, limiter: Limiter
+    sessionmaker: async_sessionmaker[AsyncSession],
+    policy: PolicyFile,
+    limiter: Limiter,
+    approval_box: ApprovalBox,
 ) -> AsyncIterator[AsyncClient]:
     """A pretend browser that talks to the app in memory, like MockMvc."""
 
@@ -102,6 +113,7 @@ async def client(
     app.dependency_overrides[get_session] = test_session
     app.dependency_overrides[get_policy] = lambda: policy  # like @MockBean PolicyFile
     app.dependency_overrides[get_limiter] = lambda: limiter  # M6 part 2: no real Redis
+    app.dependency_overrides[get_approval_box] = lambda: approval_box  # M7
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
@@ -114,7 +126,10 @@ TEST_PORTS = {"bank": 19101, "mail": 19102, "web": 19103}
 
 @pytest.fixture
 async def gateway(
-    sessionmaker: async_sessionmaker[AsyncSession], policy: PolicyFile, limiter: Limiter
+    sessionmaker: async_sessionmaker[AsyncSession],
+    policy: PolicyFile,
+    limiter: Limiter,
+    approval_box: ApprovalBox,
 ) -> AsyncIterator[None]:
     """The gateway app wired to the test database and to demo servers on TEST_PORTS."""
 
@@ -128,6 +143,7 @@ async def gateway(
     app.dependency_overrides[get_tool_router] = lambda: router
     app.dependency_overrides[get_policy] = lambda: policy
     app.dependency_overrides[get_limiter] = lambda: limiter
+    app.dependency_overrides[get_approval_box] = lambda: approval_box
     bank.reset()
     async with serve_demo_servers(TEST_PORTS):
         yield

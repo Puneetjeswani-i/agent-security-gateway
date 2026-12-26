@@ -35,7 +35,8 @@ from asg.limits import (
     to_paise,
 )
 from asg.main import app
-from asg.policy import PolicyFile, get_policy
+from asg.models import Decision
+from asg.policy import PolicyFile, Rule, get_policy
 from asg.proxy import ToolRouter, get_tool_router
 from tests.conftest import GOOD_KEY, fake_limiter
 
@@ -253,13 +254,30 @@ def fake_server(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc_id, "result": result})
 
 
+def no_approval_rules(policy: PolicyFile) -> PolicyFile:
+    """The repo's rules, but any amount to EB-555 is simply allowed.
+
+    Since M7 a transfer over Rs 2,000 waits for a person. These tests are about the
+    limits, not about approval, so they use rules where Rs 4,000 bills just go through.
+    Unknown accounts are still denied.
+    """
+    rules = [r for r in policy.rules if r.tool != "transfer_money"]
+    rules += [
+        Rule(tool="transfer_money", when={"to_account_in": ["EB-555"]}, decision=Decision.ALLOW),
+        Rule(tool="transfer_money", when={"to_account_not_in": ["EB-555"]}, decision=Decision.DENY),
+    ]
+    return PolicyFile(default=policy.default, rules=rules)
+
+
 @pytest.fixture
-async def real_limits(client: AsyncClient) -> AsyncIterator[Limiter]:
+async def real_limits(client: AsyncClient, policy: PolicyFile) -> AsyncIterator[Limiter]:
     """The default limits (5 calls, 0.5 a second, Rs 10,000 a day) and the fake servers."""
     RAN.clear()
     BANK_SAYS_NO["value"] = False
     limiter = fake_limiter()
     router = ToolRouter(UPSTREAM, httpx.AsyncClient(transport=httpx.MockTransport(fake_server)))
+    loose = no_approval_rules(policy)
+    app.dependency_overrides[get_policy] = lambda: loose
     app.dependency_overrides[get_limiter] = lambda: limiter
     app.dependency_overrides[get_tool_router] = lambda: router
     yield limiter
@@ -333,7 +351,7 @@ async def test_transfers_stop_at_the_daily_limit(
     real_limits: Limiter,
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    # Each Rs 4,000 bill passes the rules (EB-555, at most Rs 5,000). Two fit in Rs 10,000.
+    # Each Rs 4,000 bill passes the rules (EB-555; see no_approval_rules). Two fit in Rs 10,000.
     assert (await client.post("/mcp", json=bill(4000), headers=KEY)).status_code == 200
     assert (await client.post("/mcp", json=bill(4000), headers=KEY)).status_code == 200
     r = await client.post("/mcp", json=bill(4000), headers=KEY)
@@ -421,8 +439,12 @@ def agent_client() -> Client:
 
 
 @pytest.mark.usefixtures("gateway")
-async def test_real_client_hits_the_daily_limit_and_the_bank_keeps_its_money() -> None:
+async def test_real_client_hits_the_daily_limit_and_the_bank_keeps_its_money(
+    policy: PolicyFile,
+) -> None:
     limiter = fake_limiter()  # the real Rs 10,000 limit
+    loose = no_approval_rules(policy)
+    app.dependency_overrides[get_policy] = lambda: loose
     app.dependency_overrides[get_limiter] = lambda: limiter
     pay = {"from_account": "A123", "to_account": "EB-555", "amount": 4000.0}
     async with agent_client() as c:
