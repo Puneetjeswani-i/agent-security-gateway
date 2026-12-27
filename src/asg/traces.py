@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from asg.auth import get_current_agent
 from asg.db import get_session
 from asg.entities import Agent, ToolCallTrace
+from asg.injection import Verdict
 from asg.models import Decision
 
 router = APIRouter()  # like a second @RestController class
@@ -30,6 +31,7 @@ async def save_trace(
     duration_ms: float,
     ok: bool,
     reason: str | None = None,  # M6 part 2: why it was stopped, if it was
+    injection: Verdict | None = None,  # M9: what the injection check said about the result
 ) -> ToolCallTrace:
     """Write one trace row. Like traceRepository.save(new ToolCallTrace(...))."""
     trace = ToolCallTrace(
@@ -41,6 +43,8 @@ async def save_trace(
         duration_ms=duration_ms,
         ok=ok,
         reason=reason,
+        injection_tier=injection.tier.value if injection else None,
+        injection_score=injection.score if injection else None,
     )
     session.add(trace)
     await session.commit()
@@ -62,6 +66,8 @@ class TraceOut(BaseModel):
     duration_ms: float
     ok: bool
     reason: str | None
+    injection_tier: str | None
+    injection_score: float | None
     created_at: datetime
 
 

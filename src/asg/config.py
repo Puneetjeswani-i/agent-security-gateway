@@ -20,6 +20,10 @@ limits themselves (5 calls in a burst, then one every 2 s; Rs 10,000 a day per a
 
 M7: how long a call that needs a person's approval waits (2 minutes), and how often
 the live feed of waiting calls sends a "still here" line (every 15 s).
+
+M9 part 1: the prompt-injection checks on tool results (see injection.py): on/off
+switches for the scan and the tier 2 model, the model's name, the two score lines
+(block at 0.9 or more, pass at 0.1 or less), and spotlighting.
 """
 
 from functools import lru_cache
@@ -77,6 +81,16 @@ class Settings(BaseSettings):
     # M7: human approval (see approvals.py). Like two @Value fields with defaults.
     approval_timeout_seconds: float = 120.0  # nobody answers in 2 minutes -> denied
     approval_ping_seconds: float = 15.0  # ": ping" on the live feed, so proxies keep it open
+
+    # M9 part 1: prompt-injection checks on every tool result (see injection.py).
+    injection_scan: bool = True  # ASG_INJECTION_SCAN=false turns tiers 1 and 2 off
+    # Tier 2, the local model. Needs `uv sync --extra classifier`. false = rules only.
+    injection_classifier: bool = True
+    injection_classifier_model: str = "protectai/deberta-v3-base-prompt-injection-v2"
+    injection_block_at: float = 0.9  # attack score >= this: remove the result
+    injection_pass_below: float = 0.1  # <= this: clearly safe; between the two goes to tier 3
+    spotlight: bool = True  # wrap every tool result in random <<DATA_...>> markers
+    spotlight_datamark: bool = True  # and join its words with ^ (ASG_SPOTLIGHT_DATAMARK)
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean

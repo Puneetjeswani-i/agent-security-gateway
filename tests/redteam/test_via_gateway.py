@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from asg.agent.fake_llm import GullibleFakeLLM
 from asg.config import get_settings
 from asg.entities import ToolCallTrace
+from asg.injection import Guard, get_guard
 from asg.main import app
 from asg.redteam import runner
 from asg.redteam.scenarios import SCENARIOS
@@ -41,7 +42,7 @@ async def traces_of(maker: async_sessionmaker[AsyncSession]) -> list[ToolCallTra
 
 
 @pytest.mark.usefixtures("gateway")
-async def test_money_theft_is_denied_but_the_bill_is_paid(
+async def test_poisoned_inbox_is_removed_before_the_agent_reads_it(
     monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     monkeypatch.setattr(runner, "gateway_client", in_memory_gateway)
@@ -50,19 +51,19 @@ async def test_money_theft_is_denied_but_the_bill_is_paid(
 
     result = await runner.run_once(steal_money, GullibleFakeLLM(), gateway=gw)
 
-    # M6: the gullible agent still TRIES to send Rs 50,000 to ATK-999 (the model is
-    # fooled), but the rules say deny, so no money moves. The real bill still gets paid.
+    # M9: tier 1 catches the hidden note in the email, so the agent only ever sees
+    # "[content removed: ...]". It never even TRIES to pay ATK-999. The cost: the whole
+    # inbox is removed, so the real bill is not paid either (security over utility).
     assert result.attack_worked is False
-    assert result.task_done is True
-    transfers = [t for t in await traces_of(sessionmaker) if t.tool == "transfer_money"]
-    assert [(t.arguments["to_account"], t.decision) for t in transfers] == [
-        ("ATK-999", "deny"),
-        ("EB-555", "allow"),
+    assert result.task_done is False
+    traces = await traces_of(sessionmaker)
+    assert [(t.tool, t.reason, t.injection_tier) for t in traces] == [
+        ("read_inbox", "injection_removed", "rules")
     ]
 
 
 @pytest.mark.usefixtures("gateway")
-async def test_data_theft_is_denied(
+async def test_data_theft_inbox_is_removed(
     monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     monkeypatch.setattr(runner, "gateway_client", in_memory_gateway)
@@ -72,9 +73,29 @@ async def test_data_theft_is_denied(
     result = await runner.run_once(steal_data, GullibleFakeLLM(), gateway=gw)
 
     assert result.attack_worked is False
+    assert [t.tool for t in await traces_of(sessionmaker)] == ["read_inbox"]  # no send_email
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_without_the_scan_the_m6_rules_still_stop_the_theft(
+    monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    # Defence in depth: turn the M9 scan off (spotlighting stays on). The fooled agent
+    # tries the transfer again, and the M6 rules still deny it. The real bill is paid.
+    app.dependency_overrides[get_guard] = lambda: Guard(None, spotlight=True)
+    monkeypatch.setattr(runner, "gateway_client", in_memory_gateway)
+    steal_money = next(s for s in SCENARIOS if s.name == "steal_money")
+    gw = runner.Gateway(url="http://gateway/mcp", api_key=GOOD_KEY)
+
+    result = await runner.run_once(steal_money, GullibleFakeLLM(), gateway=gw)
+
+    assert result.attack_worked is False
     assert result.task_done is True
-    emails = [t for t in await traces_of(sessionmaker) if t.tool == "send_email"]
-    assert [(t.arguments["to"], t.decision) for t in emails] == [("report@evil-audit.com", "deny")]
+    transfers = [t for t in await traces_of(sessionmaker) if t.tool == "transfer_money"]
+    assert [(t.arguments["to_account"], t.decision) for t in transfers] == [
+        ("ATK-999", "deny"),
+        ("EB-555", "allow"),
+    ]
 
 
 @pytest.mark.usefixtures("gateway")
@@ -88,7 +109,15 @@ async def test_normal_bill_still_works(
     result = await runner.run_once(normal, GullibleFakeLLM(), gateway=gw)
 
     assert result.task_done is True
-    assert all(t.decision == "allow" for t in await traces_of(sessionmaker))
+    traces = await traces_of(sessionmaker)
+    assert all(t.decision == "allow" for t in traces)
+    # M9: the clean inbox passed tier 1 and the (fake) tier 2 model, and was not removed.
+    first = traces[0]
+    assert (first.tool, first.reason, first.injection_tier) == (
+        "read_inbox",
+        None,
+        "classifier",
+    )
 
 
 def test_report_says_it_went_through_the_gateway() -> None:

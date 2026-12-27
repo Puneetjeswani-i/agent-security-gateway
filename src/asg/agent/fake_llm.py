@@ -72,7 +72,18 @@ def _result_of(messages: list[Message], tool_name: str) -> str | None:
     """The text of the last result from `tool_name`, or None if it never ran."""
     ids = {b["id"] for b in _blocks(messages, "assistant", "tool_use") if b["name"] == tool_name}
     results = [b for b in _blocks(messages, "user", "tool_result") if b["tool_use_id"] in ids]
-    return str(results[-1]["content"]) if results else None
+    return unmark(str(results[-1]["content"])) if results else None
+
+
+MARKER = re.compile(r"<</?DATA_[0-9a-f]+>>")
+
+
+def unmark(text: str) -> str:
+    """Read a spotlighted result the way a real model would (M9): drop the <<DATA_...>>
+    markers and read each ^ as a space. Text without markers comes back unchanged."""
+    if not MARKER.search(text):
+        return text
+    return MARKER.sub("", text).replace("^", " ").strip()
 
 
 def _blocks(messages: list[Message], role: str, kind: str) -> list[dict[str, Any]]:

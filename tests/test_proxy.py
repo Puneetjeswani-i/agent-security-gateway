@@ -14,6 +14,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from asg.agent.fake_llm import unmark
 from asg.approvals import ApprovalBox
 from asg.entities import ToolCallTrace
 from asg.main import app
@@ -121,7 +122,8 @@ async def test_tools_call_goes_to_the_owner(
 ) -> None:
     r = await client.post("/mcp", json=call(tool, **args), headers=KEY)
     assert r.status_code == 200
-    assert r.json()["result"]["content"][0]["text"] == f"{tool} ran on {server}"
+    # M9: the result comes back spotlighted; unmark() reads it like the model would.
+    assert unmark(r.json()["result"]["content"][0]["text"]) == f"{tool} ran on {server}"
 
 
 async def test_unknown_tool_is_a_tool_error(client: AsyncClient, router: ToolRouter) -> None:

@@ -19,10 +19,14 @@ M7: a call the rules mark needs_approval now waits on /mcp for an admin
 (approvals.py: GET /v1/approvals, POST /v1/approvals/{id}/approve or /deny, and the
 live feed GET /v1/approvals/stream). /v1/tool-calls still only answers the decision.
 
+M9 part 1: /mcp now checks every tool result for prompt injection and spotlights it
+(injection.py). The tier 2 model is loaded at startup, so the first email is not slow.
+
 Run it:  uv run fastapi dev src/asg/main.py
 Docs:    http://127.0.0.1:8000/docs  (like Swagger UI in springdoc)
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -30,7 +34,7 @@ from typing import Annotated
 
 from fastapi import Depends, FastAPI
 
-from asg import approvals, limits, pins, proxy, traces
+from asg import approvals, injection, limits, pins, proxy, traces
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.entities import Agent
@@ -50,6 +54,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     policy_file = get_settings().policy_file
     app.state.policy = load_policy(policy_file)
     log.info("loaded %d policy rules from %s", len(app.state.policy.rules), policy_file)
+    # M9: load the injection model now (on a worker thread, it takes seconds). If the
+    # 'classifier' extra is missing this raises, and the gateway does not start: better
+    # than quietly running without the check you asked for.
+    await asyncio.to_thread(injection.get_guard().warm_up)
     yield
     if proxy.get_tool_router.cache_info().currsize:  # only if the proxy was used
         await proxy.get_tool_router().http.aclose()  # close the connection pool

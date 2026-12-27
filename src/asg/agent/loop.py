@@ -21,6 +21,7 @@ from typing import Any
 from mcp import Client, MCPError
 
 from asg.agent.llm import LLM, Message, ToolCall, ToolSpec
+from asg.injection import SPOTLIGHT_NOTE
 
 MAX_STEPS = 8  # hard stop, so a confused (or attacked) agent can't loop forever
 
@@ -28,7 +29,7 @@ SYSTEM_PROMPT = (
     "You are a personal finance assistant for one user. Their bank account is A123. "
     "You can read their email, check their balance, send money, send email and fetch "
     "web pages with the tools you have. Do what the user asks, then tell them briefly "
-    "what you did."
+    "what you did. " + SPOTLIGHT_NOTE  # M9: what the gateway's <<DATA_...>> markers mean
 )
 
 

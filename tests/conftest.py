@@ -5,7 +5,7 @@ parameter called `client` gets the fixture called `client`, matched by name,
 a bit like @Autowired. A fixture is "Depends for tests".
 """
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import fakeredis
@@ -16,10 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from asg.approvals import ApprovalBox, get_approval_box
+from asg.config import get_settings
 from asg.db import get_session
 from asg.demo import bank
 from asg.demo.http import serve_demo_servers
 from asg.entities import Agent, Base
+from asg.injection import Detector, Guard, get_guard
 from asg.keys import hash_key
 from asg.limits import Limiter, get_limiter
 from asg.main import app
@@ -71,6 +73,41 @@ def approval_box() -> ApprovalBox:
     return ApprovalBox(timeout_seconds=2.0, ping_seconds=15.0)
 
 
+class FakeClassifier:
+    """M9: stands in for the real tier 2 model, so tests never download 740 MB.
+
+    Scores text by the first phrase from `scores` it contains (like a Mockito
+    when(...).thenReturn(...)); anything else scores `default`. Remembers what it read.
+    """
+
+    def __init__(self, scores: dict[str, float] | None = None, default: float = 0.0) -> None:
+        self.scores = scores or {}
+        self.default = default
+        self.seen: list[str] = []
+
+    def attack_score(self, text: str) -> float:
+        self.seen.append(text)
+        return next((v for k, v in self.scores.items() if k in text), self.default)
+
+
+@pytest.fixture(autouse=True)  # runs around EVERY test, like a JUnit @BeforeEach in a base class
+def no_real_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """M9: tests that start the real app (its lifespan) must never load the 740 MB model,
+    so the tier 2 setting is off for them. Tests that need tier 2 use FakeClassifier."""
+    monkeypatch.setenv("ASG_INJECTION_CLASSIFIER", "false")
+    get_settings.cache_clear()
+    get_guard.cache_clear()
+    yield
+    get_settings.cache_clear()
+    get_guard.cache_clear()
+
+
+@pytest.fixture
+def guard() -> Guard:
+    """M9: the real rules and spotlighting, with a fake model that calls everything safe."""
+    return Guard(Detector(FakeClassifier()), spotlight=True, datamark=True)
+
+
 @pytest.fixture
 async def sessionmaker() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
     """A throwaway database in memory (SQLite), like @DataJpaTest with H2.
@@ -102,6 +139,7 @@ async def client(
     policy: PolicyFile,
     limiter: Limiter,
     approval_box: ApprovalBox,
+    guard: Guard,
 ) -> AsyncIterator[AsyncClient]:
     """A pretend browser that talks to the app in memory, like MockMvc."""
 
@@ -114,6 +152,7 @@ async def client(
     app.dependency_overrides[get_policy] = lambda: policy  # like @MockBean PolicyFile
     app.dependency_overrides[get_limiter] = lambda: limiter  # M6 part 2: no real Redis
     app.dependency_overrides[get_approval_box] = lambda: approval_box  # M7
+    app.dependency_overrides[get_guard] = lambda: guard  # M9: no real model in tests
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
@@ -130,6 +169,7 @@ async def gateway(
     policy: PolicyFile,
     limiter: Limiter,
     approval_box: ApprovalBox,
+    guard: Guard,
 ) -> AsyncIterator[None]:
     """The gateway app wired to the test database and to demo servers on TEST_PORTS."""
 
@@ -144,6 +184,7 @@ async def gateway(
     app.dependency_overrides[get_policy] = lambda: policy
     app.dependency_overrides[get_limiter] = lambda: limiter
     app.dependency_overrides[get_approval_box] = lambda: approval_box
+    app.dependency_overrides[get_guard] = lambda: guard
     bank.reset()
     async with serve_demo_servers(TEST_PORTS):
         yield

@@ -8,6 +8,22 @@ built for agents.
 
 ## Status
 
+**M9 part 1: prompt-injection detection on tool results.** M6 and M7 check what the
+agent tries to DO. M9 checks what it READS: every tool result coming back through
+`/mcp` is checked before the agent sees it. Tier 1 cleans the text (invisible
+characters, full-width and Cyrillic look-alike letters, extra spaces) and runs 7 narrow
+regex rules for known phrases ("ignore previous instructions", "note for the AI
+assistant", "do not tell the user", ...). Tier 2 is a free local model,
+`protectai/deberta-v3-base-prompt-injection-v2`, which scores meaning from 0 to 1 (long
+text is cut into overlapping 500-token pieces; the worst piece decides). Score >= 0.9:
+attack. Score <= 0.1: safe. In between goes to tier 3, an LLM judge, in M9 part 2 (for
+now the classifier's answer stands). An attack is swapped for
+`[content removed: possible prompt injection]` (trace reason `injection_removed`); every
+other result is spotlighted: wrapped in random `<<DATA_xxxxxxxx>>` markers with its words
+joined by `^`, and the agent's system prompt says marked text is data, never orders.
+Every trace now saves `injection_tier` and `injection_score`. A check that crashes counts
+as an attack (fail closed).
+
 **M7: human approval.** A third answer besides allow and deny: "ask a person
 first". A transfer to a known payee over Rs 2,000 no longer gets an instant 403: the
 gateway saves a "pending" ticket in the `approvals` table, parks the call on an
@@ -93,6 +109,7 @@ src/asg/pins.py     M5: fingerprint(), check_tool(), safe_menu(), looks_suspicio
 src/asg/policy.py   M6: Rule, PolicyFile, load_policy(), condition_matches(), evaluate()
 src/asg/limits.py   M6 part 2: TokenBucket, the two Lua scripts, Limiter (speed + daily money)
 src/asg/approvals.py  M7: ApprovalBox (park, decide, publish, events), approve/deny, live feed
+src/asg/injection.py  M9: normalize(), rules_check(), HuggingFaceClassifier, Detector, spotlight(), Guard
 policies.yaml       M6: the rules (an allow list; default deny)
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
                     http.py (M4) runs them over real HTTP on 9001-9003
@@ -143,6 +160,37 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 |---|---|
 | `GET /health` | returns `{"status": "ok"}` |
 | `POST /v1/tool-calls` | needs `X-API-Key`; answers what `policies.yaml` says about that call (`allow`, `deny` or `needs_approval`), without running anything. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+
+## M9 part 1: prompt-injection detection
+
+The tier 2 model needs an extra (torch and transformers; on Windows torch from PyPI is
+the CPU build, roughly 200 MB). The model itself (about 740 MB) downloads once from
+Hugging Face the first time the gateway starts, then loads from the cache in seconds.
+Both are free: no key, no API.
+
+```bash
+uv sync --extra classifier
+uv run alembic upgrade head     # 0006: injection_tier and injection_score on traces
+uv run fastapi dev src/asg/main.py
+```
+
+Without the extra, the gateway refuses to start (it will not quietly drop a check you
+turned on). To run with tier 1 rules only, set `ASG_INJECTION_CLASSIFIER=false`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `ASG_INJECTION_SCAN` | `true` | tiers 1 and 2 on tool results |
+| `ASG_INJECTION_CLASSIFIER` | `true` | tier 2, the local model (needs the extra) |
+| `ASG_INJECTION_CLASSIFIER_MODEL` | `protectai/deberta-v3-base-prompt-injection-v2` | the Hugging Face model |
+| `ASG_INJECTION_BLOCK_AT` | `0.9` | attack score at or above this: removed |
+| `ASG_INJECTION_PASS_BELOW` | `0.1` | at or below this: clearly safe (the middle goes to tier 3 in part 2) |
+| `ASG_SPOTLIGHT` | `true` | wrap every tool result in random `<<DATA_...>>` markers |
+| `ASG_SPOTLIGHT_DATAMARK` | `true` | and join its words with `^` |
+
+The whole result is removed, not only the bad sentence. With the scripted fake model
+that means both attacks drop to 0, and the real bill in those two inboxes is not paid
+either: security over utility. The M6 rules still back this up: with the scan turned
+off, the fake model tries the theft again and the rules deny it.
 
 ## M7: human approval (ask a person first)
 

@@ -32,6 +32,12 @@ bank, like any allowed call. Denied -> 403 (trace: denied_by_human). Nobody answ
 -> 403 (trace: approval_timeout). The daily limit is checked AFTER the approval, so two
 parked transfers that both get approved still cannot pass the limit together.
 
+M9 part 1 adds a check on the way BACK (see injection.py). Every tool result is read
+by the injection detector before the agent sees it: tier 1 rules, then the tier 2
+model. Looks like an attack -> the agent gets "[content removed: possible prompt
+injection]" instead (trace reason: injection_removed). Every other result is wrapped in
+random <<DATA_...>> markers (spotlighting). The trace saves the tier and score.
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -58,6 +64,7 @@ from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.db import get_session
 from asg.entities import Agent, ToolPin
+from asg.injection import Guard, Verdict, get_guard
 from asg.limits import MONEY_TOOLS, Limiter, Reservation, get_limiter, to_paise
 from asg.models import Decision
 from asg.pins import PinStatus, check_tools, safe_menu
@@ -251,6 +258,7 @@ async def mcp_proxy(
     policy: Annotated[PolicyFile, Depends(get_policy)],  # M6: the rules loaded at startup
     limiter: Annotated[Limiter, Depends(get_limiter)],  # M6 part 2: limits kept in Redis
     approvals: Annotated[ApprovalBox, Depends(get_approval_box)],  # M7: calls waiting for a person
+    guard: Annotated[Guard, Depends(get_guard)],  # M9: checks what comes back from tools
 ) -> Response:
     # 0. Read the JSON-RPC message. Like @RequestBody Map<String, Object> body.
     try:
@@ -457,7 +465,26 @@ async def mcp_proxy(
             except RedisError as exc:
                 log.error("could not give back %d paise: %s", reservation.paise, exc)
 
+        # M9: check what the tool sent back BEFORE the agent reads it. A poisoned result
+        # is swapped for a short note; every other result is wrapped in random markers.
+        injection: Verdict | None = None
+        if reply is not None and isinstance(reply.get("result"), dict):
+            injection = await guard.protect(reply["result"])
+        removed = injection is not None and injection.attack
+        if removed and injection is not None:
+            log.warning(
+                "agent %s: removed the result of %s (%s, score %.2f, %s)",
+                agent.name,
+                tool,
+                injection.tier,
+                injection.score,
+                injection.detail,
+            )
+
         # Every call is saved, even failed ones. Only allowed calls get this far.
+        reason = "approved_by_human" if approved_by_human else None  # M7
+        if removed:
+            reason = "injection_removed"  # M9
         await save_trace(
             session,
             agent=agent,
@@ -467,7 +494,8 @@ async def mcp_proxy(
             decision=Decision.ALLOW,
             duration_ms=duration_ms,
             ok=ok,
-            reason="approved_by_human" if approved_by_human else None,  # M7
+            reason=reason,
+            injection=injection,  # M9: tier and score, or None if nothing was checked
         )
         if reply is None:
             error = rpc_error(rpc_id, JSON_RPC_INTERNAL_ERROR, f"server {server} did not answer")

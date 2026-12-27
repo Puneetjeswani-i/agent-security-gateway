@@ -18,6 +18,16 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0",
 ]
 
+# M9: the tier 2 prompt-injection model. Optional, because torch is big:
+#   uv sync --extra classifier
+# On Windows, torch from PyPI is the CPU build (about 200 MB). Free, no key.
+# Without it, set ASG_INJECTION_CLASSIFIER=false and the gateway uses tier 1 rules only.
+[project.optional-dependencies]
+classifier = [
+    "torch>=2.4",
+    "transformers>=4.44",
+]
+
 [dependency-groups]
 dev = [
     "aiosqlite>=0.20",

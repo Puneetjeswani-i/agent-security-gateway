@@ -68,7 +68,14 @@ class ToolCallTrace(Base):  # like @Entity @Table(name = "tool_call_traces")
     # "daily_limit" or "limits_unavailable". None when it was allowed.
     # M7 adds "denied_by_human", "approval_timeout", "approval_unavailable", and
     # "approved_by_human" on a call that ran because a person said yes.
+    # M9 adds "injection_removed": the tool ran, but its result looked like a prompt
+    # injection, so the agent got a short note instead.
     reason: Mapped[str | None] = mapped_column(String(30), default=None)
+    # M9: what the injection check said about the tool's result. Which tier answered
+    # ("rules", "classifier", "judge" or "error") and the attack score, 0.0 to 1.0.
+    # None when nothing was checked (a refused call, or no text came back).
+    injection_tier: Mapped[str | None] = mapped_column(String(20), default=None)
+    injection_score: Mapped[float | None] = mapped_column(Float, default=None)
     # like @CreationTimestamp Instant createdAt; the database fills it in
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
