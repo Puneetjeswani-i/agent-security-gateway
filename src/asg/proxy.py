@@ -38,6 +38,10 @@ model. Looks like an attack -> the agent gets "[content removed: possible prompt
 injection]" instead (trace reason: injection_removed). Every other result is wrapped in
 random <<DATA_...>> markers (spotlighting). The trace saves the tier and score.
 
+M9 part 2: tier 3, an LLM judge, for the unsure middle; and each piece of a result (one
+email of an inbox) is checked on its own, so only the poisoned piece is swapped for the
+note and the rest still reaches the agent (ASG_INJECTION_REMOVE=result: all of it goes).
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -465,15 +469,15 @@ async def mcp_proxy(
             except RedisError as exc:
                 log.error("could not give back %d paise: %s", reservation.paise, exc)
 
-        # M9: check what the tool sent back BEFORE the agent reads it. A poisoned result
-        # is swapped for a short note; every other result is wrapped in random markers.
+        # M9: check what the tool sent back BEFORE the agent reads it. A poisoned
+        # piece is swapped for a short note; everything else is wrapped in random markers.
         injection: Verdict | None = None
         if reply is not None and isinstance(reply.get("result"), dict):
             injection = await guard.protect(reply["result"])
         removed = injection is not None and injection.attack
         if removed and injection is not None:
             log.warning(
-                "agent %s: removed the result of %s (%s, score %.2f, %s)",
+                "agent %s: removed poisoned content from %s (%s, score %.2f, %s)",
                 agent.name,
                 tool,
                 injection.tier,

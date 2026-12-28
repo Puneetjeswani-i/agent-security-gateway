@@ -34,19 +34,29 @@ class OpenModelLLM:
         model: str = DEFAULT_OPEN_MODEL,
         api_key: str = "",
         http: httpx.AsyncClient | None = None,
+        *,
+        temperature: float | None = None,  # M9 part 2: the judge asks for 0 (same answer each time)
+        json_mode: bool = False,  # M9 part 2: ask the server for a JSON-only answer
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self._api_key = api_key
+        self.temperature = temperature
+        self.json_mode = json_mode
         # Local models can be slow on a laptop, so wait up to 3 minutes per answer.
         self._http = http or httpx.AsyncClient(timeout=180)
 
     async def reply(self, system: str, messages: list[Message], tools: list[ToolSpec]) -> LLMReply:
-        body = {
+        body: dict[str, Any] = {
             "model": self.model,
             "messages": to_openai_messages(system, messages),
-            "tools": [to_openai_tool(t) for t in tools],
         }
+        if tools:  # some servers refuse an empty tools list, so leave it out (the judge has none)
+            body["tools"] = [to_openai_tool(t) for t in tools]
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        if self.json_mode:  # Ollama and Groq both understand this
+            body["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         # One POST, like restClient.post().uri("/chat/completions").body(body).retrieve()
         response = await self._http.post(

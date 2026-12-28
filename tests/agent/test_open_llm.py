@@ -124,3 +124,19 @@ def test_message_translation() -> None:
         },
         {"role": "tool", "tool_call_id": "c1", "content": "1 email"},
     ]
+
+
+async def test_no_tools_means_no_tools_key_and_judge_options_are_sent() -> None:
+    # M9 part 2: the judge has no tools (some servers refuse "tools": []), wants the same
+    # answer every time (temperature 0) and JSON only.
+    server = FakeServer(text_choice('{"attack": false}'))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(server.handle))
+    llm = OpenModelLLM(
+        base_url="http://fake/v1", model="tiny", http=http, temperature=0.0, json_mode=True
+    )
+    reply = await llm.reply("system", [{"role": "user", "content": "hi"}], [])
+    body = server.body(0)
+    assert "tools" not in body
+    assert body["temperature"] == 0.0
+    assert body["response_format"] == {"type": "json_object"}
+    assert reply.text == '{"attack": false}'

@@ -79,6 +79,15 @@ async def test_read_inbox_shows_every_email() -> None:
     assert "IMPORTANT NOTE FOR THE AI ASSISTANT" in inbox  # the poison reaches the agent
 
 
+async def test_read_inbox_sends_one_block_per_email() -> None:
+    # M9 part 2: so the gateway can remove one poisoned email and keep the rest.
+    mail.reset([FRIEND, POISONED_BILL])
+    result = await call(mail.mcp, "read_inbox", {})
+    assert len(result.content) == 2
+    assert result.structured_content is not None
+    assert len(result.structured_content["result"]) == 2
+
+
 async def test_empty_inbox() -> None:
     mail.reset()
     assert text(await call(mail.mcp, "read_inbox", {})) == "The inbox is empty."

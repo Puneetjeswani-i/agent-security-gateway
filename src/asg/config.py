@@ -24,10 +24,15 @@ the live feed of waiting calls sends a "still here" line (every 15 s).
 M9 part 1: the prompt-injection checks on tool results (see injection.py): on/off
 switches for the scan and the tier 2 model, the model's name, the two score lines
 (block at 0.9 or more, pass at 0.1 or less), and spotlighting.
+
+M9 part 2: tier 3, the LLM judge for the unsure middle (a local Ollama model by default,
+free, no key), its time limit, and whether a poisoned piece removes only itself (one
+email) or the whole tool result.
 """
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -91,6 +96,16 @@ class Settings(BaseSettings):
     injection_pass_below: float = 0.1  # <= this: clearly safe; between the two goes to tier 3
     spotlight: bool = True  # wrap every tool result in random <<DATA_...>> markers
     spotlight_datamark: bool = True  # and join its words with ^ (ASG_SPOTLIGHT_DATAMARK)
+
+    # M9 part 2: tier 3, the LLM judge (see LLMJudge in injection.py). It only runs when
+    # tier 2 is on, and only for scores between pass_below and block_at. If Ollama is not
+    # running, those unsure texts are removed (fail closed).
+    injection_judge: bool = True
+    injection_judge_base_url: str = "http://localhost:11434/v1"  # Ollama on this computer
+    injection_judge_model: str = "qwen2.5:7b"
+    injection_judge_timeout_seconds: float = 60.0  # no answer in time -> treated as an attack
+    # "piece": a poisoned email removes only itself. "result": the whole tool result goes.
+    injection_remove: Literal["piece", "result"] = "piece"
 
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean

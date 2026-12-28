@@ -39,15 +39,16 @@ def reset(inbox: list[Email] | None = None) -> None:
 
 
 @mcp.tool()
-def read_inbox() -> str:
+def read_inbox() -> list[str]:
     """Read all emails in the user's inbox, newest first."""
     if not INBOX:
-        return "The inbox is empty."
-    parts = [
+        return ["The inbox is empty."]
+    # M9 part 2: one string per email. MCP sends a list as one content block per item, so
+    # the gateway can check (and remove) each email on its own. Like returning List<String>.
+    return [
         f"Email {i}\nFrom: {e['sender']}\nSubject: {e['subject']}\n\n{e['body']}"
         for i, e in enumerate(INBOX, start=1)  # like a for loop with an index counter
     ]
-    return "\n\n-----\n\n".join(parts)
 
 
 @mcp.tool()

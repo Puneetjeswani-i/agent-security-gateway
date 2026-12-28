@@ -95,6 +95,7 @@ def no_real_model(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """M9: tests that start the real app (its lifespan) must never load the 740 MB model,
     so the tier 2 setting is off for them. Tests that need tier 2 use FakeClassifier."""
     monkeypatch.setenv("ASG_INJECTION_CLASSIFIER", "false")
+    monkeypatch.setenv("ASG_INJECTION_JUDGE", "false")  # M9 part 2: never call a real Ollama
     get_settings.cache_clear()
     get_guard.cache_clear()
     yield
