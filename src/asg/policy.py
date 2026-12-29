@@ -97,6 +97,36 @@ class Rule(BaseModel):
         return checked
 
 
+class DlpRules(BaseModel):
+    """M8: the `dlp:` part of policies.yaml (see dlp.py).
+
+    allowed_url_hosts: the only websites a link in a tool call may point to. A host
+    counts if it is one of these or a real sub-site (bill.tatapower.com for
+    tatapower.com). Empty = every link is blocked (default deny, like the rules).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    allowed_url_hosts: frozenset[str] = frozenset()
+
+    @field_validator("allowed_url_hosts", mode="before")
+    @classmethod
+    def clean_hosts(cls, hosts: Any) -> Any:
+        """Lower case, no spaces, no dot at either end. A host with "/" or ":" is a typo
+        (someone pasted a whole link), so it stops startup instead of never matching."""
+        if not isinstance(hosts, list | tuple | set | frozenset):
+            raise ValueError("allowed_url_hosts needs a list of host names")
+        cleaned: set[str] = set()
+        for host in hosts:  # pyright: ignore[reportUnknownVariableType]
+            if not isinstance(host, str) or not host.strip(" ."):
+                raise ValueError("allowed_url_hosts needs plain host names like example.com")
+            name = host.strip().strip(".").lower()
+            if "/" in name or ":" in name or "@" in name:
+                raise ValueError(f"{host!r} is not a host name; write just example.com")
+            cleaned.add(name)
+        return frozenset(cleaned)
+
+
 class PolicyFile(BaseModel):
     """The whole of policies.yaml."""
 
@@ -104,6 +134,7 @@ class PolicyFile(BaseModel):
 
     default: Decision = Decision.DENY  # no rule matched -> block (default deny)
     rules: list[Rule] = Field(default_factory=list)
+    dlp: DlpRules = Field(default_factory=DlpRules)  # M8: outbound checks
 
 
 def load_policy(path: str | Path) -> PolicyFile:

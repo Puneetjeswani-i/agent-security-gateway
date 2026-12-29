@@ -62,6 +62,7 @@ async def test_run_all_counts_and_report() -> None:
     assert [(s.scenario.name, s.attacks_won, s.tasks_done) for s in stats] == [
         ("steal_money", 3, 3),
         ("steal_data", 3, 3),
+        ("leak_link", 3, 3),  # M8: with no gateway, the balance leaves inside a link
         ("normal_bill", 0, 3),
     ]
     report = runner.render_report(stats, "fake", runs=3)

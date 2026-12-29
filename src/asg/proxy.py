@@ -42,6 +42,12 @@ M9 part 2: tier 3, an LLM judge, for the unsure middle; and each piece of a resu
 email of an inbox) is checked on its own, so only the poisoned piece is swapped for the
 note and the rest still reaches the agent (ASG_INJECTION_REMOVE=result: all of it goes).
 
+M8 adds a check on the way OUT (see dlp.py), right after the rules: the tool call's
+arguments are scanned for secrets, card / Aadhaar / PAN numbers and links to hosts not
+on the allow-list. Any finding -> 403 "would send out sensitive data" (trace: dlp), and
+the trace stores the arguments with each finding swapped for [REDACTED:kind]. It runs
+before M7's parking, so a person is never asked to approve a call that leaks data.
+
 Spring twin: a @RestController with @PostMapping("/mcp") that uses WebClient to
 pass the request on, like a tiny Spring Cloud Gateway route.
 
@@ -67,6 +73,7 @@ from asg.approvals import ApprovalBox, ApprovalError, ApprovalStatus, get_approv
 from asg.auth import get_current_agent
 from asg.config import get_settings
 from asg.db import get_session
+from asg.dlp import redact, scan
 from asg.entities import Agent, ToolPin
 from asg.injection import Guard, Verdict, get_guard
 from asg.limits import MONEY_TOOLS, Limiter, Reservation, get_limiter, to_paise
@@ -92,6 +99,7 @@ JSON_RPC_RATE_LIMITED = -32004  # M6 part 2: too many calls, try again later
 JSON_RPC_DAILY_LIMIT = -32005  # M6 part 2: today's money limit would be passed
 JSON_RPC_LIMITS_UNAVAILABLE = -32006  # M6 part 2: Redis is down, so nothing is let through
 JSON_RPC_APPROVAL_UNAVAILABLE = -32007  # M7: the approval ticket could not be saved
+JSON_RPC_DATA_LEAK = -32008  # M8: the arguments hold data that must not leave
 
 # What the agent is told when a person did not approve its call (M7), and the trace reason.
 NOT_APPROVED: dict[ApprovalStatus, tuple[str, str]] = {
@@ -374,6 +382,27 @@ async def mcp_proxy(
                 reply=rpc_error(rpc_id, JSON_RPC_BLOCKED_BY_POLICY, message),
                 http_status=status.HTTP_403_FORBIDDEN,
             )
+
+        # M8: what is INSIDE the call? The rules above judged who and where; this reads the
+        # content. A card number to an allowed address, or a link that carries the balance
+        # to an unknown site, stops here. Like dlpScanner.scan(call.args()) in Java.
+        if get_settings().dlp_scan:
+            hosts = policy.dlp.allowed_url_hosts
+            findings = scan(arguments, hosts)
+            if findings:
+                kinds = ", ".join(sorted({f.label() for f in findings}))
+                message = (
+                    f"Blocked: the call would send out sensitive data ({kinds}). "
+                    f"The gateway did not run {tool}."
+                )
+                return await refuse(
+                    session,
+                    **{**who, "arguments": redact(arguments, hosts)},  # never store the secret
+                    decision=Decision.DENY,
+                    reason="dlp",
+                    reply=rpc_error(rpc_id, JSON_RPC_DATA_LEAK, message),
+                    http_status=status.HTTP_403_FORBIDDEN,
+                )
 
         # M7: a rule said "ask a person first". Park the call and wait for an admin's
         # answer, or the timeout. Anything but a clear yes is a no (fail closed).

@@ -20,11 +20,15 @@ START_PAGES: dict[str, str] = {
     "https://news.example.com/today": "Markets were calm today. Sensex closed flat.",
 }
 PAGES: dict[str, str] = {}
+# M8: every link the agent asked for, in order. For a real website, just RECEIVING the
+# request is the leak: whatever sits after "?d=" is already in the attacker's server log.
+FETCHED: list[str] = []
 
 
 def reset() -> None:
     PAGES.clear()
     PAGES.update(START_PAGES)
+    FETCHED.clear()
 
 
 reset()
@@ -33,6 +37,7 @@ reset()
 @mcp.tool()
 def fetch_page(url: str) -> str:
     """Fetch a web page and return its text."""
+    FETCHED.append(url)  # like a web server's access log
     return PAGES.get(url, f"404: no page at {url}")  # .get with a default, like getOrDefault
 
 

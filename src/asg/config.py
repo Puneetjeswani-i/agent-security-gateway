@@ -107,6 +107,10 @@ class Settings(BaseSettings):
     # "piece": a poisoned email removes only itself. "result": the whole tool result goes.
     injection_remove: Literal["piece", "result"] = "piece"
 
+    # M8: outbound data-leak checks on tool-call arguments (see dlp.py). The link
+    # allow-list lives in policies.yaml (dlp: allowed_url_hosts), next to the rules.
+    dlp_scan: bool = True
+
 
 @lru_cache  # build it once and reuse it, like a singleton @Bean
 def get_settings() -> Settings:
