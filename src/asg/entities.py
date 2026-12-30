@@ -7,7 +7,7 @@ is in Spring: it turns rows into Python objects and back.
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, MetaData, String, func, true
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, MetaData, String, Text, func, true
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -135,3 +135,37 @@ class Approval(Base):  # like @Entity @Table(name = "approvals")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # When a person answered or the wait ran out. None while pending.
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class AuditEntry(Base):  # like @Entity @Table(name = "audit_log")
+    """One line of the tamper-evident audit log (M10): a coach in the train.
+
+    Every saved trace also adds one line here. Each line stores the fingerprint of the
+    line before it (prev_hash) and its own fingerprint (hash), made from prev_hash plus
+    all of its own fields. So the lines are hooked together: change or delete any old
+    line and the hooks after it stop matching. `uv run asg verify` walks the hooks.
+
+    Only ever INSERT here, never UPDATE or DELETE (like an append-only ledger table).
+    """
+
+    __tablename__ = "audit_log"
+
+    # 1, 2, 3, ... with no gaps. We pick the number ourselves (no auto-increment), and
+    # because it is the primary key, two lines can never share a number: if two callers
+    # race for line 8, the database lets one in and refuses the other (it then retries).
+    seq: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    # The time as ISO text in UTC ("2026-12-30T11:05:00.123456+00:00"), not a DateTime
+    # column, so the exact characters that went into the hash come back out unchanged.
+    at: Mapped[str] = mapped_column(String(40))
+    trace_id: Mapped[int | None] = mapped_column(default=None)  # the tool_call_traces row
+    agent: Mapped[str] = mapped_column(String(100))  # agent name
+    server: Mapped[str] = mapped_column(String(50))
+    tool: Mapped[str] = mapped_column(String(100))
+    decision: Mapped[str] = mapped_column(String(20))  # allow, deny or needs_approval
+    reason: Mapped[str | None] = mapped_column(String(30), default=None)
+    ok: Mapped[bool]
+    # The arguments with secrets swapped for [REDACTED:kind] (M8's redact), as sorted
+    # JSON text, cut to a few hundred characters. Never a card number or a key.
+    args_summary: Mapped[str] = mapped_column(Text)
+    prev_hash: Mapped[str] = mapped_column(String(64))  # 64 zeros for line 1 (genesis)
+    hash: Mapped[str] = mapped_column(String(64))  # SHA-256 of prev_hash + this line

@@ -1,6 +1,9 @@
 """Tracing: save every tool call, and show the latest ones (M4 step 4).
 
 Spring twin: a TraceService (save) plus a small @RestController (GET /v1/traces).
+
+M10: every saved trace also adds one line to the hash-chained audit log (audit.py),
+so all the decisions from M5 to M9 land in the log without touching those milestones.
 """
 
 from datetime import datetime
@@ -11,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from asg import audit
 from asg.auth import get_current_agent
 from asg.db import get_session
 from asg.entities import Agent, ToolCallTrace
@@ -33,7 +37,8 @@ async def save_trace(
     reason: str | None = None,  # M6 part 2: why it was stopped, if it was
     injection: Verdict | None = None,  # M9: what the injection check said about the result
 ) -> ToolCallTrace:
-    """Write one trace row. Like traceRepository.save(new ToolCallTrace(...))."""
+    """Write one trace row, then its audit line. Like traceRepository.save(...) then
+    auditService.append(...)."""
     trace = ToolCallTrace(
         agent_id=agent.id,
         server=server,
@@ -48,6 +53,18 @@ async def save_trace(
     )
     session.add(trace)
     await session.commit()
+    # M10: one chained audit line per trace, with the arguments redacted (M8).
+    await audit.append(
+        session,
+        agent=agent.name,
+        server=server,
+        tool=tool,
+        decision=decision.value,
+        reason=reason,
+        ok=ok,
+        arguments=arguments,
+        trace_id=trace.id,
+    )
     return trace
 
 

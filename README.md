@@ -8,6 +8,19 @@ built for agents.
 
 ## Status
 
+**M10: a tamper-evident audit log (hash chain + `asg verify`).** Every saved trace now
+also adds one line to `audit_log` (migration 0007). Each line stores the hash of the
+line before it (`prev_hash`, 64 zeros for line 1) and its own `hash`: SHA-256 of
+sorted-key JSON of all its fields, `prev_hash` included. Arguments are stored only after
+M8's `redact()`, cut to 500 characters. `uv run asg verify` walks the log from line 1 and
+prints `chain OK` (exit 0) or `BROKEN at line N: missing line / broken link / edited`
+(exit 1). A full rewrite of every hash after an edit looks fine on its own, so
+`uv run asg head` prints the newest hash for you to keep somewhere else, and
+`asg verify --expect-head <hash>` compares against it. Two guards stop the chain from
+forking: an asyncio lock (one append at a time per process) and `seq` as the primary
+key (a second process that loses the race gets IntegrityError and retries).
+Signed checkpoints (Ed25519) are left for after 4 Jan.
+
 **M8: outbound data-leak checks (DLP).** M9 checks what comes IN to the agent; M8
 checks what goes OUT. Right after the M6 rules (and before M7 parks a call for a
 person), `dlp.scan` walks every value in the tool call's arguments, nested ones and
@@ -135,6 +148,8 @@ src/asg/policy.py   M6: Rule, PolicyFile, load_policy(), condition_matches(), ev
 src/asg/limits.py   M6 part 2: TokenBucket, the two Lua scripts, Limiter (speed + daily money)
 src/asg/approvals.py  M7: ApprovalBox (park, decide, publish, events), approve/deny, live feed
 src/asg/dlp.py      M8: find_secrets(), find_ids() (Luhn, Verhoeff, PAN), find_leak_links(), scan(), redact()
+src/asg/audit.py    M10: the hash chain: append() (lock + retry), verify_entries(), verify()
+src/asg/cli.py      M10: the `asg` command (`asg verify`, `asg head`)
 src/asg/injection.py  M9: normalize(), rules_check(), HuggingFaceClassifier, LLMJudge, Detector, spotlight(), Guard
 policies.yaml       M6: the rules (an allow list; default deny); M8: the link host allow-list
 src/asg/demo/       M3 demo MCP servers: bank.py, mail.py, web.py, plus emails.py (the poison);
@@ -187,6 +202,28 @@ curl -X POST http://127.0.0.1:8000/v1/tool-calls \
 |---|---|
 | `GET /health` | returns `{"status": "ok"}` |
 | `POST /v1/tool-calls` | needs `X-API-Key`; answers what `policies.yaml` says about that call (`allow`, `deny` or `needs_approval`), without running anything. No key: 401 `missing key`. Wrong key or blocked agent: 401 `invalid key`. Missing `agent_id` or `tool`: 422 |
+
+## M10: the tamper-evident audit log
+
+Once, after `git pull`:
+
+```bash
+uv sync                       # installs the new `asg` command
+uv run alembic upgrade head   # 0007: the audit_log table
+```
+
+Then, with the gateway used for a while (say after a red-team run):
+
+```bash
+uv run asg verify             # chain OK: 21 lines, head c5e0...
+uv run asg head               # line 21, head c5e0...  -> keep a copy of this hash
+uv run asg verify --expect-head c5e0...   # later: catches a rewritten history
+```
+
+To see it catch a change, edit one line by hand (for example
+`UPDATE audit_log SET decision = 'allow' WHERE seq = 2;` in psql) and run
+`uv run asg verify` again: `BROKEN at line 2: edited`, exit code 1.
+The audit log is only ever added to; lines from before 0007 have no audit line.
 
 ## M9 part 2: the LLM judge and the results table
 

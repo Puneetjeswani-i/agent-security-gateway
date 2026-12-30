@@ -22,6 +22,10 @@ dependencies = [
 #   uv sync --extra classifier
 # On Windows, torch from PyPI is the CPU build (about 200 MB). Free, no key.
 # Without it, set ASG_INJECTION_CLASSIFIER=false and the gateway uses tier 1 rules only.
+# M10: `uv run asg verify` and `uv run asg head`. Like a Spring Boot CommandLineRunner.
+[project.scripts]
+asg = "asg.cli:main"
+
 [project.optional-dependencies]
 classifier = [
     "torch>=2.4",
